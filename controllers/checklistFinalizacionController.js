@@ -25,7 +25,7 @@
  */
 const prisma = require('../config/prisma');
 const { registrarActividadTecnico } = require('../utils/actividadTecnico');
-const { esRolGestion, motivoBloqueo } = require('../utils/registrosTecnico');
+const { esRolGestion, motivoBloqueo, puedeEditarRegistrosEmergencia } = require('../utils/registrosTecnico');
 const { registrarAuditoria } = require('../utils/auditoria');
 const { generarInformeFinalizacionPdf, descargarArchivoImagen } = require('../utils/informeServicioPdf');
 const { subirObjeto, rutaDesdeKey, urlPresigned, keyDesdeRuta } = require('../utils/storage');
@@ -64,6 +64,10 @@ function motivoVentanaChecklist(user, servicio) {
 }
 
 function puedeEditarChecklist(user, servicio) {
+  // Emergencia: cualquier rol del módulo (utils/registrosTecnico.js). La ventana
+  // por estado sigue en motivoVentanaChecklist: el informe PDF se emite al
+  // finalizar y no se regenera.
+  if (puedeEditarRegistrosEmergencia(user, servicio)) return true;
   // Coordinación revisa y corrige el material del técnico antes de pasarlo a
   // Administración; el corte por estado lo aplica el llamador (más abajo).
   if (esRolGestion(user)) return true;
@@ -216,7 +220,7 @@ const actualizarPlantilla = async (req, res) => {
 
 const SERVICIO_INCLUDE_PERMISO = {
   asignaciones: { where: { estado: 1 } },
-  emergencia: { select: { id: true } },
+  emergencia: { select: { id: true, estado: true } },
   correctivo: { select: { id: true } }
 };
 
@@ -333,6 +337,10 @@ const guardarRespuestaItem = async (req, res) => {
     const item = ctx.plantilla.items.find(it => it.id === idItem);
     if (!item) return res.status(400).json({ error: 'El ítem no pertenece al checklist de este servicio' });
 
+    const previa = await prisma.tbl_servicios_finalizacion_respuestas.findUnique({
+      where: { id_checklist_id_item: { id_checklist: ctx.checklist.id, id_item: idItem } }
+    });
+
     const respuestaGuardada = await prisma.tbl_servicios_finalizacion_respuestas.upsert({
       where: { id_checklist_id_item: { id_checklist: ctx.checklist.id, id_item: idItem } },
       update: { respuesta, nota, estado: 1, user_id_modification: req.user.id, date_time_modification: new Date() },
@@ -341,6 +349,19 @@ const guardarRespuestaItem = async (req, res) => {
     });
 
     await registrarActividadTecnico(idServicio, req.user.id, 'Checklist de finalización actualizado');
+
+    // Historial del checklist: solo si algo cambió (el panel guarda en cada clic).
+    const vigentePrevia = previa && previa.estado === 1 ? previa : null;
+    if (!vigentePrevia || vigentePrevia.respuesta !== respuesta || (vigentePrevia.nota || null) !== nota) {
+      const foto = (r) => ({ id_servicio: idServicio, id_item: idItem, item: item.texto, respuesta: r.respuesta, nota: r.nota || null });
+      await registrarAuditoria({
+        id_usuario: req.user.id, entidad: 'tbl_servicios_finalizacion_respuestas', id_entidad: respuestaGuardada.id,
+        accion: vigentePrevia ? 'UPDATE' : 'CREATE',
+        valor_anterior: vigentePrevia ? foto(vigentePrevia) : null,
+        valor_nuevo: foto({ respuesta, nota }),
+        ip: req.ip
+      });
+    }
     res.json({ data: respuestaGuardada });
   } catch (err) {
     console.error('[checklistFinalizacion.guardarRespuestaItem]', err);
@@ -427,6 +448,10 @@ const agregarFotoItem = async (req, res) => {
       include: { archivo: { select: SELECT_ARCHIVO } }
     });
 
+    await registrarAuditoria({
+      id_usuario: req.user.id, entidad: 'tbl_servicios_evidencias', id_entidad: foto.id,
+      accion: 'CREATE', valor_nuevo: foto, ip: req.ip
+    });
     res.status(201).json({ data: foto });
   } catch (err) {
     console.error('[checklistFinalizacion.agregarFotoItem]', err);
@@ -458,6 +483,10 @@ const eliminarFotoItem = async (req, res) => {
     await prisma.tbl_servicios_evidencias.update({
       where: { id: idFoto },
       data: { estado: 0, user_id_modification: req.user.id, date_time_modification: new Date() }
+    });
+    await registrarAuditoria({
+      id_usuario: req.user.id, entidad: 'tbl_servicios_evidencias', id_entidad: idFoto,
+      accion: 'DELETE', valor_anterior: foto, ip: req.ip
     });
     res.json({ ok: true });
   } catch (err) {

@@ -2,7 +2,10 @@ const prisma = require('../config/prisma');
 const { registrarActividadTecnico } = require('../utils/actividadTecnico');
 const { registrarAuditoria } = require('../utils/auditoria');
 const { estaServicioFinalizado } = require('../utils/estadoServicio');
-const { esRolGestion, motivoBloqueo } = require('../utils/registrosTecnico');
+const {
+  esRolGestion, motivoBloqueo, puedeEditarRegistrosEmergencia,
+  SELECT_EMERGENCIA_PERMISO, ROLES_EDICION_EMERGENCIA
+} = require('../utils/registrosTecnico');
 const { adjuntarAutorSinTecnico } = require('../utils/autorRegistro');
 
 /**
@@ -78,13 +81,16 @@ const subirEvidencia = async (req, res) => {
     const bloqueoSeccion = motivoBloqueoCoordinacion(req.user, momentoNorm, 'subir evidencias');
     if (bloqueoSeccion) return res.status(403).json({ error: bloqueoSeccion });
     const servicio = await prisma.tbl_servicios_proyectos.findUnique({
-      where: { id: id_servicio }, include: { asignaciones: { where: { estado: 1 } } }
+      where: { id: id_servicio },
+      include: { asignaciones: { where: { estado: 1 } }, emergencia: SELECT_EMERGENCIA_PERMISO }
     });
     if (!servicio) return res.status(404).json({ error: 'Servicio no encontrado' });
-    // El técnico sube evidencias mientras ejecuta; los roles de gestión pueden
-    // además completarlas después, hasta la revisión administrativa (ver
-    // utils/registrosTecnico.js).
-    if (esRolGestion(req.user)) {
+    // Emergencia: cualquier rol del módulo y en cualquier estado (registrosTecnico.js).
+    // Resto: el técnico sube evidencias mientras ejecuta; los roles de gestión
+    // pueden además completarlas después, hasta la revisión administrativa.
+    if (puedeEditarRegistrosEmergencia(req.user, servicio)) {
+      // permitido
+    } else if (esRolGestion(req.user)) {
       const bloqueo = motivoBloqueo(req.user, servicio, 'subir evidencias');
       if (bloqueo) return res.status(400).json({ error: bloqueo });
     } else if (req.user.rol_codigo !== 'tecnico' || !tecnicoAsignado(req.user, servicio.asignaciones)) {
@@ -124,6 +130,11 @@ const subirEvidencia = async (req, res) => {
     // Subir evidencia es trabajo en obra: enciende "En curso" si el servicio
     // seguía en Pendiente/Asignado.
     await registrarActividadTecnico(id_servicio, req.user.id, 'Evidencia cargada');
+    // Queda en el historial de la sección (quién subió qué y cuándo).
+    await registrarAuditoria({
+      id_usuario: req.user.id, entidad: 'tbl_servicios_evidencias', id_entidad: evidencia.id,
+      accion: 'CREATE', valor_nuevo: evidencia, ip: req.ip
+    });
     res.status(201).json({ data: evidencia });
   } catch (err) {
     console.error(err);
@@ -170,7 +181,8 @@ const actualizarEvidencia = async (req, res) => {
         servicio: {
           select: {
             estado_servicio: true,
-            asignaciones: { where: { estado: 1 }, select: { id_tecnico: true } }
+            asignaciones: { where: { estado: 1 }, select: { id_tecnico: true } },
+            emergencia: SELECT_EMERGENCIA_PERMISO
           }
         }
       }
@@ -184,7 +196,9 @@ const actualizarEvidencia = async (req, res) => {
     if (bloqueoOrigen) return res.status(403).json({ error: bloqueoOrigen });
     const bloqueoDestino = motivoBloqueoCoordinacion(req.user, momento, 'mover evidencias');
     if (bloqueoDestino) return res.status(403).json({ error: bloqueoDestino });
-    if (esRolGestion(req.user)) {
+    if (puedeEditarRegistrosEmergencia(req.user, previa.servicio)) {
+      // Emergencia: cualquier rol del módulo y en cualquier estado.
+    } else if (esRolGestion(req.user)) {
       const bloqueo = motivoBloqueo(req.user, previa.servicio, 'editar evidencias');
       if (bloqueo) return res.status(400).json({ error: bloqueo });
     } else if (req.user.rol_codigo !== 'tecnico' || !tecnicoAsignado(req.user, previa.servicio?.asignaciones)) {
@@ -230,7 +244,8 @@ const INCLUDE_ELIMINAR = {
   servicio: {
     select: {
       estado_servicio: true,
-      asignaciones: { where: { estado: 1 }, select: { id_tecnico: true } }
+      asignaciones: { where: { estado: 1 }, select: { id_tecnico: true } },
+      emergencia: SELECT_EMERGENCIA_PERMISO
     }
   }
 };
@@ -243,9 +258,13 @@ function motivoBloqueoEliminar(user, previa) {
   // Si otro rol pudiera borrarlas, el control de la sección sería aparente.
   const bloqueoSeccion = motivoBloqueoCoordinacion(user, previa.momento, 'eliminar evidencias');
   if (bloqueoSeccion) return { status: 403, error: bloqueoSeccion };
+  // Emergencia: cualquier rol del módulo y en cualquier estado (registrosTecnico.js).
+  if (puedeEditarRegistrosEmergencia(user, previa.servicio)) return null;
   if (esRolGestion(user)) {
     const bloqueo = motivoBloqueo(user, previa.servicio, 'eliminar evidencias');
     if (bloqueo) return { status: 400, error: bloqueo };
+  } else if (user.rol_codigo !== 'tecnico') {
+    return { status: 403, error: 'No tiene permiso para eliminar evidencias' };
   } else if (!tecnicoAsignado(user, previa.servicio?.asignaciones)) {
     // Foto del expediente de otro ascensor.
     return { status: 404, error: 'Evidencia no encontrada' };
@@ -258,8 +277,9 @@ function motivoBloqueoEliminar(user, previa) {
 const eliminarEvidencia = async (req, res) => {
   try {
     // Coordinación revisa el material antes de pasarlo a Administración, así que
-    // también retira una foto mal tomada o duplicada.
-    if (!esRolGestion(req.user) && req.user.rol_codigo !== 'tecnico') {
+    // también retira una foto mal tomada o duplicada. Contabilidad entra solo
+    // por las emergencias (lo decide motivoBloqueoEliminar).
+    if (!ROLES_EDICION_EMERGENCIA.includes(req.user.rol_codigo)) {
       return res.status(403).json({ error: 'No tiene permiso para eliminar evidencias' });
     }
     const id = Number(req.params.id);
@@ -296,7 +316,7 @@ const eliminarEvidencia = async (req, res) => {
  */
 const eliminarEvidenciasLote = async (req, res) => {
   try {
-    if (!esRolGestion(req.user) && req.user.rol_codigo !== 'tecnico') {
+    if (!ROLES_EDICION_EMERGENCIA.includes(req.user.rol_codigo)) {
       return res.status(403).json({ error: 'No tiene permiso para eliminar evidencias' });
     }
     const id_servicio = Number(req.params.id);

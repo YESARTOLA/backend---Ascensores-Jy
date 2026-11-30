@@ -29,7 +29,10 @@ const { mesesParaVisitas } = require('./frecuenciaMantenimiento');
 const { generarProgramacion, mesesConMantenimiento } = require('./planMantenimientoMensual');
 const { crearCobroInicial } = require('./crearCobroInicial');
 const { estadoEmergenciaDesdeServicio, estadoCorrectivoDesdeServicio } = require('./estadoAtencion');
+const { urgenciaParaAlta } = require('./urgenciaAtencion');
 
+// Niveles de la atención rápida (emergencias y correctivos tienen sus propias
+// opciones informativas en utils/urgenciaAtencion.js).
 function nivelUrgencia(valor, defaultValor) {
   return ['alta', 'media', 'baja'].includes(valor) ? valor : defaultValor;
 }
@@ -122,7 +125,7 @@ async function replicarEnModulo(tx, args) {
         id_cliente: idCliente,
         id_ascensor: primerAscensor,
         motivo,
-        nivel_urgencia: nivelUrgencia(d.nivel_urgencia, 'alta'),
+        nivel_urgencia: urgenciaParaAlta('emergencia', d.nivel_urgencia),
         estado_emergencia: estadoEmergenciaDesdeServicio(servicio),
         observaciones: obs,
         user_id_registration: usuarioId
@@ -140,7 +143,7 @@ async function replicarEnModulo(tx, args) {
         id_cliente: idCliente,
         id_ascensor: primerAscensor,
         falla,
-        nivel_urgencia: nivelUrgencia(d.nivel_urgencia, 'media'),
+        nivel_urgencia: urgenciaParaAlta('correctivo', d.nivel_urgencia),
         estado_correctivo: estadoCorrectivoDesdeServicio(servicio),
         observaciones: obs,
         user_id_registration: usuarioId

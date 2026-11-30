@@ -18,6 +18,10 @@ const { whereAprobadaEnRango } = require('../utils/estadoCotizacion');
 const { fechaUltimoAbono, sincronizarFechasPagoCuotas } = require('../utils/fechaPagoCuotas');
 const { aplicarCambioMontoAbono } = require('../utils/recalculoCobro');
 const { INCLUDE_HISTORIAL_INICIO, fechasServicioContable } = require('../utils/fechaServicioContable');
+const {
+  INCLUDE_PAGOS_DETRACCION, resolverDetraccion, centavosPagados,
+  resumenDetraccionPago, resumenDetraccionCobro
+} = require('../utils/detraccion');
 
 const ETIQUETA_POR_METODO = Object.fromEntries(METODOS_PAGO.map(m => [m.codigo, m.etiqueta]));
 
@@ -385,7 +389,11 @@ const obtener = async (req, res) => {
             ascensores: { where: { estado: 1 }, include: { ascensor: true } }
           }
         },
-        pagos: { where: { estado: 1 }, include: { archivo: true, cuenta_bancaria: true, documentos: INCLUDE_DOCUMENTOS }, orderBy: { id: 'desc' } },
+        pagos: {
+          where: { estado: 1 },
+          include: { archivo: true, cuenta_bancaria: true, documentos: INCLUDE_DOCUMENTOS, pagos_detraccion: INCLUDE_PAGOS_DETRACCION },
+          orderBy: { id: 'desc' }
+        },
         cuotas: { where: { estado: 1 }, orderBy: { numero_cuota: 'asc' }, include: { facturas: { where: { estado: 1 } } } },
         recordatorios: { orderBy: { id: 'desc' } },
         facturas: { include: { archivo: true, documentos: INCLUDE_DOCUMENTOS, cuota: true } }
@@ -411,6 +419,10 @@ const obtener = async (req, res) => {
         detalle_mensual: detallePorCuota.get(c.id) || null
       }));
     }
+    // Detracción de cada abono (lo que hay, lo depositado y lo que falta) y su
+    // total del cobro: derivados de los depósitos (utils/detraccion.js).
+    metricas.pagos = (metricas.pagos || []).map(p => ({ ...p, detraccion: resumenDetraccionPago(p) }));
+    metricas.resumen_detraccion = resumenDetraccionCobro(cobro.pagos);
     res.json({ data: { ...metricas, aprobacion_cotizacion: aprobacionCotizacion } });
   } catch (err) {
     console.error(err);
@@ -704,6 +716,13 @@ const registrarPago = async (req, res) => {
       return res.status(400).json({ error: 'El abono excede el saldo. Solo Super Admin puede sobrepasarlo' });
     }
 
+    // Detracción: el porcentaje que el cliente descuenta de este abono y
+    // deposita aparte. No cambia la imputación del abono (se aplica completo
+    // al cobro); se controla con sus depósitos (utils/detraccion.js).
+    const detraccion = resolverDetraccion({
+      monto, porcentaje: d.porcentaje_detraccion, montoDetraccion: d.monto_detraccion, moneda: cobro.moneda
+    });
+
     const metodoPago = String(d.metodo_pago || 'Efectivo');
     if (!METODOS_PAGO_CODIGOS.includes(metodoPago)) {
       return res.status(400).json({ error: `Método de pago inválido. Valores permitidos: ${METODOS_PAGO_CODIGOS.join(', ')}` });
@@ -740,6 +759,8 @@ const registrarPago = async (req, res) => {
           id_archivo_comprobante: d.id_archivo_comprobante || null,
           id_cuenta_bancaria: idCuentaBancaria,
           observaciones: d.observaciones || null,
+          porcentaje_detraccion: detraccion.porcentaje_detraccion,
+          monto_detraccion: detraccion.monto_detraccion,
           registrado_por: req.user.id,
           user_id_registration: req.user.id
         }
@@ -835,6 +856,7 @@ const registrarPago = async (req, res) => {
       accion: 'CREATE',
       valor_nuevo: {
         monto, saldo: nuevoSaldo,
+        ...(detraccion.monto_detraccion > 0 && detraccion),
         ...(documentos.length > 0 && {
           documentos: documentos.map(c => ({ id: c.id, id_archivo: c.id_archivo, tipo_documento: c.tipo_documento }))
         })
@@ -911,10 +933,13 @@ async function propagarCobroAlServicio(cobro, { estado_cobro, total_abonado, sal
  *  - Documentos adicionales (constancia de detracción, de pago…): `documentos`
  *    es la lista completa que debe quedar (utils/documentosPago.js); los
  *    quitados se dan de baja con su archivo. Si el body no la trae, no se tocan.
+ *  - Detracción (porcentaje y monto, utils/detraccion.js): si el body no la
+ *    trae se conserva. No puede quedar por debajo de lo ya depositado de ella.
  *  - Todo queda en auditoría con los valores anteriores.
  *
  * Body: { monto, fecha_pago: 'YYYY-MM-DD', metodo_pago, id_cuenta_bancaria?,
  *         id_archivo_comprobante?, observaciones?,
+ *         porcentaje_detraccion?, monto_detraccion?,
  *         documentos?: [{ id } | { id_archivo, tipo_documento, descripcion? }] }
  */
 const editarPago = async (req, res) => {
@@ -957,6 +982,27 @@ const editarPago = async (req, res) => {
     }
     const observaciones = d.observaciones ? String(d.observaciones).trim() || null : null;
 
+    // Detracción: si el body no la trae se conserva la registrada. En ningún
+    // caso puede quedar por encima del monto del abono ni por debajo de lo que
+    // ya se depositó de ella (habría que corregir o quitar antes esos depósitos).
+    const detraccion = d.porcentaje_detraccion !== undefined
+      ? resolverDetraccion({ monto, porcentaje: d.porcentaje_detraccion, montoDetraccion: d.monto_detraccion, moneda: cobro.moneda })
+      : {
+          porcentaje_detraccion: pago.porcentaje_detraccion != null ? Number(pago.porcentaje_detraccion) : null,
+          monto_detraccion: Number(pago.monto_detraccion || 0)
+        };
+    if (aCentavos(detraccion.monto_detraccion) > aCentavos(monto)) {
+      return res.status(400).json({ error: 'La detracción no puede ser mayor que el monto del abono' });
+    }
+    const depositadoCents = centavosPagados(await prisma.tbl_pagos_detracciones.findMany({
+      where: { id_pago: idPago, estado: 1 }, select: { monto: true }
+    }));
+    if (aCentavos(detraccion.monto_detraccion) < depositadoCents) {
+      return res.status(400).json({
+        error: `De la detracción de este abono ya se registraron depósitos por ${aSoles(depositadoCents).toFixed(2)}: no puede quedar por debajo de eso. Corrige o quita primero esos depósitos.`
+      });
+    }
+
     const deltaCents = aCentavos(monto) - aCentavos(pago.monto);
     if (deltaCents !== 0) {
       if (['Cerrado', 'Incobrable'].includes(cobro.estado_cobro)) {
@@ -973,11 +1019,13 @@ const editarPago = async (req, res) => {
     const anterior = {
       monto: Number(pago.monto), fecha_pago: fechaAnterior, metodo_pago: pago.metodo_pago,
       id_cuenta_bancaria: pago.id_cuenta_bancaria, id_archivo_comprobante: pago.id_archivo_comprobante,
-      observaciones: pago.observaciones
+      observaciones: pago.observaciones,
+      porcentaje_detraccion: pago.porcentaje_detraccion != null ? Number(pago.porcentaje_detraccion) : null,
+      monto_detraccion: Number(pago.monto_detraccion || 0)
     };
     const nuevo = {
       monto, fecha_pago: fechaYMD, metodo_pago: metodoPago, id_cuenta_bancaria: idCuentaBancaria,
-      id_archivo_comprobante: idArchivo, observaciones
+      id_archivo_comprobante: idArchivo, observaciones, ...detraccion
     };
     const archivoReemplazado = pago.id_archivo_comprobante && pago.id_archivo_comprobante !== idArchivo
       ? pago.id_archivo_comprobante
@@ -989,6 +1037,7 @@ const editarPago = async (req, res) => {
         data: {
           monto, fecha_pago: fechaAbono, metodo_pago: metodoPago, id_cuenta_bancaria: idCuentaBancaria,
           id_archivo_comprobante: idArchivo, observaciones,
+          porcentaje_detraccion: detraccion.porcentaje_detraccion, monto_detraccion: detraccion.monto_detraccion,
           user_id_modification: req.user.id, date_time_modification: new Date()
         }
       });

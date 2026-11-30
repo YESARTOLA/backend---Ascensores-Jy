@@ -694,7 +694,9 @@ const convertir = async (req, res) => {
           horaProgramada: d.hora_programada || null,
           fechaProgramada: parseYMDLima(d.fecha_programada),
           usuarioId: req.user.id,
-          datosModulo: { motivo: descripcion, falla: descripcion, nivel_urgencia: d.prioridad },
+          // Sin urgencia: la de emergencias/correctivos es informativa y no
+          // equivale a la prioridad del lead; nace con la inicial del módulo.
+          datosModulo: { motivo: descripcion, falla: descripcion },
           origenEtiqueta: `conversión de lead #${id}`
         });
       }

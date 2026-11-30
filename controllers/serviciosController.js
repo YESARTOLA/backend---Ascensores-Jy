@@ -3,7 +3,11 @@ const { ESTADO_EVENTO_FINALIZADO, ESTADO_EVENTO_CANCELADO } = require('../utils/
 const { registrarAuditoria } = require('../utils/auditoria');
 // Roles con visibilidad de datos económicos (SSoT compartido con el resto del backend).
 const { ROLES_FINANZAS: ROLES_PRECIO } = require('../utils/visibilidadFinanzas');
-const { esRolGestion, motivoBloqueo, expedienteCongelado } = require('../utils/registrosTecnico');
+const {
+  esRolGestion, motivoBloqueo, expedienteCongelado,
+  puedeEditarRegistrosEmergencia, SELECT_EMERGENCIA_PERMISO
+} = require('../utils/registrosTecnico');
+const { historialDeServicio, SECCIONES_SERVICIO } = require('../utils/historialCambios');
 const { adjuntarAutorSinTecnico } = require('../utils/autorRegistro');
 const { generarCodigoServicio } = require('../utils/codigoServicio');
 const {
@@ -1971,6 +1975,9 @@ const realizados = async (req, res) => {
               asignaciones: { where: { estado: 1 }, include: { tecnico: true } },
               guias: { where: { estado: 1 }, include: { archivo: true } },
               evidencias: { where: { estado: 1 } },
+              // ¿Es de una emergencia? Su informe lo corrige cualquier rol del
+              // módulo (utils/registrosTecnico.js → puedeEditarRegistrosEmergencia).
+              emergencia: { select: { id: true } },
               // Precio pactado del plan que cubre el mantenimiento: los
               // servicios de plan no llevan precio propio, así que sin esto la
               // columna "Total" mostraba S/ 0.00 en cada visita.
@@ -1980,7 +1987,11 @@ const realizados = async (req, res) => {
               historial_estados: INCLUDE_HISTORIAL_INICIO,
               // Primera aprobación de la cotización: "Fecha registro" de un
               // correctivo que aún no tiene OT (utils/fechasContables.js).
-              cotizacion: SELECT_REGISTRO_APROBACION.cotizacion,
+              // `id` y `codigo`: enlace a la cotización en la columna "Código"
+              // de Contabilidad.
+              cotizacion: {
+                select: { id: true, codigo: true, ...SELECT_REGISTRO_APROBACION.cotizacion.select }
+              },
               cobro: { include: { facturas: true } }
             }
           }
@@ -2062,6 +2073,32 @@ function puedeUsuarioGestionarGuia(user, asignaciones) {
   return !!(esResponsable || unicoTec);
 }
 
+// Roles que gestionan la OT fuera de las emergencias (el técnico, solo como
+// responsable documental).
+const ROLES_OT = ['super_admin', 'admin', 'coordinador', 'tecnico'];
+
+/**
+ * Regla única para registrar o quitar la OT. Devuelve { status, error } o null.
+ *  - Emergencia: cualquier rol del módulo, en cualquier estado salvo cancelada
+ *    (utils/registrosTecnico.js → puedeEditarRegistrosEmergencia).
+ *  - Resto: tras la revisión administrativa la OT se congela (salvo para
+ *    Administración) y el técnico solo toca la de un servicio suyo como
+ *    responsable documental (mismo criterio que la guía).
+ */
+function motivoBloqueoOt(user, servicio, accion) {
+  if (puedeEditarRegistrosEmergencia(user, servicio)) return null;
+  if (!ROLES_OT.includes(user.rol_codigo)) {
+    return { status: 403, error: `No tiene permiso para ${accion} la OT` };
+  }
+  if (expedienteCongelado(user, servicio.estado_servicio)) {
+    return { status: 409, error: `El servicio está en "${servicio.estado_servicio}": la OT ya no se puede modificar` };
+  }
+  if (user.rol_codigo === 'tecnico' && !puedeUsuarioGestionarGuia(user, servicio.asignaciones)) {
+    return { status: 403, error: `Solo el responsable documental puede ${accion} la OT` };
+  }
+  return null;
+}
+
 /**
  * Registra (o reemplaza) la ORDEN DE TRABAJO del servicio.
  *
@@ -2088,22 +2125,13 @@ const guardarOt = async (req, res) => {
       select: {
         id: true, estado: true, estado_servicio: true, numero_ot: true, id_archivo_ot: true,
         ot_subida_en: true, ot_subida_por: true,
-        asignaciones: { where: { estado: 1 }, select: { id_tecnico: true, responsable_documentacion: true } }
+        asignaciones: { where: { estado: 1 }, select: { id_tecnico: true, responsable_documentacion: true } },
+        emergencia: SELECT_EMERGENCIA_PERMISO
       }
     });
     if (!servicio || servicio.estado !== 1) return res.status(404).json({ error: 'Servicio no encontrado' });
-    // Una vez que el servicio pasó a revisión/cobro su documentación queda
-    // congelada, salvo para Administración (ver utils/registrosTecnico.js).
-    if (expedienteCongelado(req.user, servicio.estado_servicio)) {
-      return res.status(409).json({
-        error: `El servicio está en "${servicio.estado_servicio}": la OT ya no se puede modificar`
-      });
-    }
-    // El técnico solo toca la OT de un servicio suyo (mismo criterio que la guía).
-    if (req.user.rol_codigo === 'tecnico'
-        && !puedeUsuarioGestionarGuia(req.user, servicio.asignaciones)) {
-      return res.status(403).json({ error: 'Solo el responsable documental puede registrar la OT' });
-    }
+    const bloqueoOt = motivoBloqueoOt(req.user, servicio, 'registrar');
+    if (bloqueoOt) return res.status(bloqueoOt.status).json({ error: bloqueoOt.error });
 
     // `ot_subida_en` es la fecha de registro del servicio en Contabilidad y
     // Facturas (utils/fechasContables.js). Si Administración corrige la OT de un
@@ -2155,14 +2183,15 @@ const eliminarOt = async (req, res) => {
     const id = Number(req.params.id);
     const servicio = await prisma.tbl_servicios_proyectos.findUnique({
       where: { id },
-      select: { id: true, estado: true, estado_servicio: true, numero_ot: true, id_archivo_ot: true }
+      select: {
+        id: true, estado: true, estado_servicio: true, numero_ot: true, id_archivo_ot: true,
+        asignaciones: { where: { estado: 1 }, select: { id_tecnico: true, responsable_documentacion: true } },
+        emergencia: SELECT_EMERGENCIA_PERMISO
+      }
     });
     if (!servicio || servicio.estado !== 1) return res.status(404).json({ error: 'Servicio no encontrado' });
-    if (expedienteCongelado(req.user, servicio.estado_servicio)) {
-      return res.status(409).json({
-        error: `El servicio está en "${servicio.estado_servicio}": la OT ya no se puede modificar`
-      });
-    }
+    const bloqueoOt = motivoBloqueoOt(req.user, servicio, 'quitar');
+    if (bloqueoOt) return res.status(bloqueoOt.status).json({ error: bloqueoOt.error });
     if (!servicio.numero_ot && !servicio.id_archivo_ot) {
       return res.status(400).json({ error: 'El servicio no tiene OT registrada' });
     }
@@ -2215,15 +2244,18 @@ const crearGuia = async (req, res) => {
 
     const servicio = await prisma.tbl_servicios_proyectos.findUnique({
       where: { id: id_servicio },
-      include: { asignaciones: { where: { estado: 1 } } }
+      include: { asignaciones: { where: { estado: 1 } }, emergencia: SELECT_EMERGENCIA_PERMISO }
     });
     if (!servicio) return res.status(404).json({ error: 'Servicio no encontrado' });
 
-    if (!puedeUsuarioGestionarGuia(req.user, servicio.asignaciones)) {
-      return res.status(403).json({ error: 'No tiene permisos para gestionar guías de este servicio' });
-    }
-    if (expedienteCongelado(req.user, servicio.estado_servicio)) {
-      return res.status(400).json({ error: `El servicio está ${servicio.estado_servicio}: no se pueden registrar guías de salida` });
+    // Emergencia: cualquier rol del módulo y en cualquier estado (registrosTecnico.js).
+    if (!puedeEditarRegistrosEmergencia(req.user, servicio)) {
+      if (!puedeUsuarioGestionarGuia(req.user, servicio.asignaciones)) {
+        return res.status(403).json({ error: 'No tiene permisos para gestionar guías de este servicio' });
+      }
+      if (expedienteCongelado(req.user, servicio.estado_servicio)) {
+        return res.status(400).json({ error: `El servicio está ${servicio.estado_servicio}: no se pueden registrar guías de salida` });
+      }
     }
 
     // La guía queda a nombre del técnico (el que la carga o el responsable
@@ -2273,7 +2305,7 @@ const actualizarGuia = async (req, res) => {
 
     const guiaPrevia = await prisma.tbl_servicios_guias.findUnique({
       where: { id: id_guia },
-      include: { servicio: { include: { asignaciones: { where: { estado: 1 } } } } }
+      include: { servicio: { include: { asignaciones: { where: { estado: 1 } }, emergencia: SELECT_EMERGENCIA_PERMISO } } }
     });
     if (!guiaPrevia) return res.status(404).json({ error: 'Guía no encontrada' });
     if (guiaPrevia.estado === 0) return res.status(400).json({ error: 'La guía está eliminada' });
@@ -2281,11 +2313,13 @@ const actualizarGuia = async (req, res) => {
       return res.status(400).json({ error: 'La guía no pertenece a este servicio' });
     }
 
-    if (!puedeUsuarioGestionarGuia(req.user, guiaPrevia.servicio.asignaciones)) {
-      return res.status(403).json({ error: 'No tiene permisos para gestionar guías de este servicio' });
-    }
-    if (expedienteCongelado(req.user, guiaPrevia.servicio.estado_servicio)) {
-      return res.status(400).json({ error: `El servicio está ${guiaPrevia.servicio.estado_servicio}: no se pueden modificar guías de salida` });
+    if (!puedeEditarRegistrosEmergencia(req.user, guiaPrevia.servicio)) {
+      if (!puedeUsuarioGestionarGuia(req.user, guiaPrevia.servicio.asignaciones)) {
+        return res.status(403).json({ error: 'No tiene permisos para gestionar guías de este servicio' });
+      }
+      if (expedienteCongelado(req.user, guiaPrevia.servicio.estado_servicio)) {
+        return res.status(400).json({ error: `El servicio está ${guiaPrevia.servicio.estado_servicio}: no se pueden modificar guías de salida` });
+      }
     }
 
     const data = {
@@ -2346,12 +2380,23 @@ const actualizarInformeTecnico = async (req, res) => {
     const id = Number(req.params.id);
     const realizado = await prisma.tbl_servicios_realizados.findFirst({
       where: { id_servicio: id, estado: 1 },
-      include: { servicio: { select: { id: true, codigo: true, estado_servicio: true } } }
+      include: {
+        servicio: {
+          select: {
+            id: true, codigo: true, estado_servicio: true,
+            asignaciones: { where: { estado: 1 }, select: { id_tecnico: true } },
+            emergencia: SELECT_EMERGENCIA_PERMISO
+          }
+        }
+      }
     });
     if (!realizado) {
       return res.status(404).json({ error: 'Este servicio todavía no tiene informe de cierre' });
     }
-    const bloqueo = motivoBloqueo(req.user, realizado.servicio, 'editar el informe del técnico');
+    // Emergencia: cualquier rol del módulo y en cualquier estado (registrosTecnico.js).
+    const bloqueo = puedeEditarRegistrosEmergencia(req.user, realizado.servicio)
+      ? null
+      : motivoBloqueo(req.user, realizado.servicio, 'editar el informe del técnico');
     if (bloqueo) {
       return res.status(esRolGestion(req.user) ? 400 : 403).json({ error: bloqueo });
     }
@@ -2381,6 +2426,57 @@ const actualizarInformeTecnico = async (req, res) => {
   }
 };
 
+/**
+ * ¿Alcanza este usuario el servicio? Mismas reglas que el detalle (`obtener`):
+ * ámbito, edificio activo, tipo de edificio y, para el técnico, estar asignado.
+ */
+async function servicioAccesible(user, id) {
+  const servicio = await prisma.tbl_servicios_proyectos.findUnique({
+    where: { id },
+    select: {
+      id: true, tipo_registro: true,
+      ascensores: { where: { estado: 1 }, select: { estado: true, ascensor: { select: { edificio: { select: { estado: true, tipo: true } } } } } },
+      asignaciones: { where: { estado: 1 }, select: { id_tecnico: true } }
+    }
+  });
+  if (!servicio) return false;
+  if (!puedeVerTipoRegistro(user, servicio.tipo_registro)) return false;
+  if (!servicioVisiblePorEdificio(user, servicio)) return false;
+  const tiposEdif = tiposEdificioPermitidos(user);
+  if (tiposEdif) {
+    const vinculos = servicio.ascensores || [];
+    if (vinculos.length > 0 && !vinculos.some(sa => tiposEdif.includes(sa.ascensor?.edificio?.tipo))) return false;
+  }
+  if (user.rol_codigo === 'tecnico') {
+    return (servicio.asignaciones || []).some(a => a.id_tecnico === user.id_tecnico);
+  }
+  return true;
+}
+
+/**
+ * GET /servicios/:id/historial?seccion=…[&momento=…] — historial de cambios de
+ * una sección del detalle: guias, ot, evidencias (momento = Antes | Despues |
+ * Coordinacion), observaciones, checklist o informe. Lo ve quien ve el servicio;
+ * Contabilidad no ve las observaciones técnicas, tampoco su historial.
+ */
+const historial = async (req, res) => {
+  try {
+    const id = Number(req.params.id);
+    const seccion = String(req.query.seccion || '');
+    if (!SECCIONES_SERVICIO[seccion]) {
+      return res.status(400).json({ error: `Sección inválida (use ${Object.keys(SECCIONES_SERVICIO).join(', ')})` });
+    }
+    if (seccion === 'observaciones' && req.user.rol_codigo === 'contabilidad') {
+      return res.status(403).json({ error: 'No autorizado para ver observaciones técnicas' });
+    }
+    if (!await servicioAccesible(req.user, id)) return res.status(404).json({ error: 'Servicio no encontrado' });
+    res.json({ data: await historialDeServicio(id, seccion, { momento: req.query.momento }) });
+  } catch (err) {
+    console.error('[servicios.historial]', err);
+    res.status(500).json({ error: 'Error al obtener el historial' });
+  }
+};
+
 const eliminarGuia = async (req, res) => {
   try {
     const id_servicio = Number(req.params.id);
@@ -2388,15 +2484,31 @@ const eliminarGuia = async (req, res) => {
 
     const previa = await prisma.tbl_servicios_guias.findUnique({
       where: { id: id_guia },
-      include: { archivo: true, servicio: { select: { estado_servicio: true } } }
+      include: {
+        archivo: true,
+        servicio: {
+          select: {
+            estado_servicio: true,
+            asignaciones: { where: { estado: 1 }, select: { id_tecnico: true } },
+            emergencia: SELECT_EMERGENCIA_PERMISO
+          }
+        }
+      }
     });
     if (!previa) return res.status(404).json({ error: 'Guía no encontrada' });
     if (previa.estado === 0) return res.status(400).json({ error: 'Guía ya eliminada' });
     if (previa.id_servicio !== id_servicio) {
       return res.status(400).json({ error: 'La guía no pertenece a este servicio' });
     }
-    if (expedienteCongelado(req.user, previa.servicio?.estado_servicio)) {
-      return res.status(400).json({ error: `El servicio está ${previa.servicio.estado_servicio}: no se pueden eliminar guías de salida` });
+    // Emergencia: cualquier rol del módulo y en cualquier estado. Resto: los roles
+    // de gestión, hasta la revisión administrativa (salvo Administración).
+    if (!puedeEditarRegistrosEmergencia(req.user, previa.servicio)) {
+      if (!esRolGestion(req.user)) {
+        return res.status(403).json({ error: 'No tiene permiso para eliminar guías de salida' });
+      }
+      if (expedienteCongelado(req.user, previa.servicio?.estado_servicio)) {
+        return res.status(400).json({ error: `El servicio está ${previa.servicio.estado_servicio}: no se pueden eliminar guías de salida` });
+      }
     }
 
     await prisma.tbl_servicios_guias.update({
@@ -2760,6 +2872,6 @@ module.exports = {
   asignarTecnicos, finalizarServicio, cancelar, eliminar, realizados,
   promoverBorrador, revisarServicio, cambiarRequiereFactura, cambiarProgramacion,
   actualizarDatosContacto, habilitarCierreFueraPlazo,
-  crearGuia, actualizarGuia, eliminarGuia, actualizarInformeTecnico,
+  crearGuia, actualizarGuia, eliminarGuia, historial, actualizarInformeTecnico,
   guardarOt, eliminarOt
 };

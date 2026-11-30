@@ -106,6 +106,7 @@ app.use('/api/leads', require('./routes/leadsRoutes'));
 app.use('/api/atenciones-rapidas', require('./routes/atencionesRapidasRoutes'));
 app.use('/api/calendario', require('./routes/calendarioRoutes'));
 app.use('/api/recordatorios', require('./routes/recordatoriosRoutes'));
+app.use('/api/historial-ascensores', require('./routes/historialAscensoresRoutes'));
 app.use('/api/dashboard', require('./routes/dashboardRoutes'));
 app.use('/api/reportes', require('./routes/reportesRoutes'));
 app.use('/api/auditoria', require('./routes/auditoriaRoutes'));

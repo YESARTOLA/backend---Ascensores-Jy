@@ -1245,6 +1245,13 @@ model tbl_pagos {
   id_archivo_comprobante Int?
   id_cuenta_bancaria     Int?
   observaciones          String?
+  // Detracción (SPOT) del abono: porcentaje que el cliente descuenta del abono
+  // y deposita aparte, en la cuenta de detracciones. El abono se imputa al
+  // cobro por su monto COMPLETO; la detracción se controla por separado con
+  // sus depósitos (tbl_pagos_detracciones). null / 0 = sin detracción.
+  // Regla única en utils/detraccion.js.
+  porcentaje_detraccion  Decimal?               @db.Decimal(5, 2)
+  monto_detraccion       Decimal                @default(0) @db.Decimal(12, 2)
   registrado_por         Int?
   estado                 Int                    @default(1)
   user_id_registration   Int?
@@ -1258,6 +1265,34 @@ model tbl_pagos {
   archivo                tbl_archivos?          @relation(fields: [id_archivo_comprobante], references: [id])
   cuenta_bancaria        tbl_cuentas_bancarias? @relation(fields: [id_cuenta_bancaria], references: [id])
   documentos             tbl_pagos_archivos[]
+  pagos_detraccion       tbl_pagos_detracciones[]
+}
+
+// Depósitos (pagos) de la detracción de un abono. Lo que va a ser de
+// detracción se fija al registrar el abono (tbl_pagos.monto_detraccion); el
+// cliente lo deposita después, en una o varias veces. Lo pagado, lo pendiente
+// y el estado se DERIVAN de los depósitos activos (utils/detraccion.js).
+model tbl_pagos_detracciones {
+  id                     Int                    @id @default(autoincrement())
+  id_pago                Int
+  monto                  Decimal                @db.Decimal(12, 2)
+  fecha_pago             DateTime               @db.Date
+  // N° de la constancia de depósito / operación del Banco de la Nación.
+  numero_constancia      String?                @db.VarChar(60)
+  id_cuenta_bancaria     Int?
+  id_archivo_constancia  Int?
+  observaciones          String?
+  registrado_por         Int?
+  estado                 Int                    @default(1)
+  user_id_registration   Int?
+  date_time_registration DateTime?              @default(now()) @db.Timestamptz(6)
+  user_id_modification   Int?
+  date_time_modification DateTime?              @db.Timestamptz(6)
+  pago                   tbl_pagos              @relation(fields: [id_pago], references: [id], onDelete: Cascade)
+  cuenta_bancaria        tbl_cuentas_bancarias? @relation(fields: [id_cuenta_bancaria], references: [id])
+  archivo                tbl_archivos?          @relation(fields: [id_archivo_constancia], references: [id])
+
+  @@index([id_pago])
 }
 
 // Documentos de soporte de un abono, además de su comprobante
@@ -1389,7 +1424,8 @@ model tbl_archivos {
   facturas_documentos         tbl_facturas_archivos[]
   pagos                       tbl_pagos[]
   pagos_documentos            tbl_pagos_archivos[]
-  cotizaciones_pdf          tbl_cotizaciones_versiones[]           @relation("CotizacionVersionPdf")
+  pagos_detraccion            tbl_pagos_detracciones[]
+  cotizaciones_pdf         tbl_cotizaciones_versiones[]           @relation("CotizacionVersionPdf")
   cotizaciones_respaldo       tbl_cotizaciones_versiones[]           @relation("CotizacionVersionRespaldo")
   cotizaciones_archivos       tbl_cotizaciones_archivos[]
   servicios_ot                tbl_servicios_proyectos[]              @relation("ServicioOt")
@@ -1724,6 +1760,7 @@ model tbl_cuentas_bancarias {
   user_id_modification   Int?
   date_time_modification DateTime?   @db.Timestamptz(6)
   pagos                  tbl_pagos[]
+  pagos_detraccion       tbl_pagos_detracciones[]
 }
 
 // ---------------------------------------------------------------------

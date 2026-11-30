@@ -54,10 +54,6 @@ function normalizarAdjuntos(crudo) {
     .filter(a => Number.isInteger(a.id_archivo) && a.id_archivo > 0);
 }
 
-/** ¿El rol del usuario puede adjuntar o eliminar? */
-function puedeGestionar(user) {
-  return ROLES_GESTION.includes(user?.rol_codigo);
-}
 
 /**
  * @param {object} cfg
@@ -68,8 +64,12 @@ function puedeGestionar(user) {
  * @param {string} cfg.porRegistro   texto para el tope ("por emergencia")
  * @param {string} cfg.noEncontrado  mensaje 404 del registro ("Emergencia no encontrada")
  * @param {string} cfg.log           prefijo de los logs ("emergencias")
+ * @param {string[]} [cfg.rolesGestion] roles que adjuntan/eliminan (por defecto ROLES_GESTION)
  */
-function crearAdjuntosRegistro({ modelo, fk, tipoArchivo, max, porRegistro, noEncontrado, log }) {
+function crearAdjuntosRegistro({ modelo, fk, tipoArchivo, max, porRegistro, noEncontrado, log, rolesGestion = ROLES_GESTION }) {
+  /** ¿El rol del usuario puede adjuntar o eliminar en este módulo? */
+  const puedeGestionar = (user) => rolesGestion.includes(user?.rol_codigo);
+
   /**
    * Vincula archivos ya subidos (POST /archivos) a un registro. Se usa tanto en
    * la creación —donde el registro todavía no existía al momento de subir—
@@ -167,12 +167,18 @@ function crearAdjuntosRegistro({ modelo, fk, tipoArchivo, max, porRegistro, noEn
       try {
         const id = Number(req.params.id);
         if (!await registroVisible(req.user, id)) return res.status(404).json({ error: noEncontrado });
+        if (!puedeGestionar(req.user)) return res.status(403).json({ error: 'No tiene permiso para adjuntar archivos' });
         const creados = await vincularAdjuntosEnTx(prisma, id, req.body?.archivos, req.user.id);
         if (creados === 0) return res.status(400).json({ error: 'No se recibió ningún archivo válido' });
 
+        // Los nombres van en la auditoría para que el historial diga QUÉ se agregó.
+        const idsArchivos = normalizarAdjuntos(req.body?.archivos).map(a => a.id_archivo);
+        const nombres = (await prisma.tbl_archivos.findMany({
+          where: { id: { in: idsArchivos } }, select: { nombre_original: true }
+        })).map(a => a.nombre_original).filter(Boolean);
         await registrarAuditoria({
           id_usuario: req.user.id, entidad: modelo, id_entidad: id,
-          accion: 'CREATE', valor_nuevo: { [fk]: id, adjuntos: creados }, ip: req.ip
+          accion: 'CREATE', valor_nuevo: { [fk]: id, adjuntos: creados, archivos: nombres }, ip: req.ip
         });
         res.status(201).json({ data: await listarDe(id) });
       } catch (err) {
@@ -187,6 +193,7 @@ function crearAdjuntosRegistro({ modelo, fk, tipoArchivo, max, porRegistro, noEn
         const id = Number(req.params.id);
         const idVinculo = Number(req.params.idVinculo);
         if (!await registroVisible(req.user, id)) return res.status(404).json({ error: noEncontrado });
+        if (!puedeGestionar(req.user)) return res.status(403).json({ error: 'No tiene permiso para quitar adjuntos' });
         const vinculo = await prisma[modelo].findFirst({
           where: { id: idVinculo, [fk]: id, estado: 1 },
           include: { archivo: { select: { id: true, ruta_almacenamiento: true } } }
@@ -223,7 +230,7 @@ function crearAdjuntosRegistro({ modelo, fk, tipoArchivo, max, porRegistro, noEn
 
   return {
     TIPO_ARCHIVO: tipoArchivo,
-    ROLES_GESTION,
+    ROLES_GESTION: rolesGestion,
     MAX_ADJUNTOS: max,
     SELECT_ARCHIVO,
     INCLUDE_ADJUNTOS,

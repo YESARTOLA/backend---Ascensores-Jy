@@ -84,12 +84,69 @@ function motivoBloqueo(user, servicio, accion = 'modificar estos registros') {
   return `El servicio está ${estado}: ya pasó la revisión administrativa, solo Administración puede ${accion}`;
 }
 
+// ---------------------------------------------------------------------------
+// EMERGENCIAS: edición abierta
+//
+// Pedido expreso (30/11/2026): en una EMERGENCIA, tanto el registro de la
+// emergencia como los registros de ejecución de su servicio (evidencias, guía
+// de salida, OT, observaciones técnicas, checklist e informe del técnico) los
+// puede editar CUALQUIER rol que accede a la emergencia, y en cualquier estado
+// —también atendida, finalizada, revisada o cerrada—. El técnico, solo en las
+// emergencias donde está asignado (las únicas que ve).
+//
+// Lo único que sigue cerrado es la emergencia CANCELADA: el trabajo no se hizo
+// y reprogramarla volvería a poner eventos en el calendario de un servicio
+// muerto.
+//
+// El contrapeso es el historial: cada edición queda en la auditoría y se
+// consulta con el botón «Historial» de cada sección (utils/historialCambios.js).
+// ---------------------------------------------------------------------------
+
+// Todos los roles que ven el módulo Emergencias. Espejo del frontend
+// (utils/estadoServicio.js → ROLES_EDICION_EMERGENCIA).
+const ROLES_EDICION_EMERGENCIA = ['super_admin', 'admin', 'coordinador', 'contabilidad', 'tecnico'];
+
+// Lo que hay que cargar del servicio para aplicar la regla (junto con
+// `estado_servicio` y las `asignaciones` activas con `id_tecnico`).
+const SELECT_EMERGENCIA_PERMISO = { select: { id: true, estado: true } };
+
+/** ¿El servicio atiende una emergencia (activa)? Requiere `emergencia` cargada. */
+function esServicioDeEmergencia(servicio) {
+  return !!servicio?.emergencia && servicio.emergencia.estado !== 0;
+}
+
+/** ¿El técnico de este usuario está asignado al servicio? */
+function tecnicoAsignadoAlServicio(user, servicio) {
+  if (!user?.id_tecnico) return false;
+  return (servicio?.asignaciones || []).some(a => a.id_tecnico === user.id_tecnico && a.estado !== 0);
+}
+
+/**
+ * ¿Puede este usuario crear, editar o eliminar los registros de ejecución de
+ * este servicio por tratarse de una emergencia? Si devuelve true, el llamador
+ * se salta las ventanas por estado y las restricciones de rol habituales.
+ * Si devuelve false, rigen las reglas normales de cada registro.
+ */
+function puedeEditarRegistrosEmergencia(user, servicio) {
+  if (!esServicioDeEmergencia(servicio)) return false;
+  if (servicio.estado_servicio === ESTADO_SERVICIO_CANCELADO) return false;
+  const rol = user?.rol_codigo;
+  if (!ROLES_EDICION_EMERGENCIA.includes(rol)) return false;
+  if (rol === 'tecnico') return tecnicoAsignadoAlServicio(user, servicio);
+  return true;
+}
+
 module.exports = {
   ROLES_GESTION,
   ROLES_EDICION_SERVICIO_CERRADO,
+  ROLES_EDICION_EMERGENCIA,
+  SELECT_EMERGENCIA_PERMISO,
   esRolGestion,
   puedeEditarServicioCerrado,
   expedienteCongelado,
   puedeGestionarRegistros,
-  motivoBloqueo
+  motivoBloqueo,
+  esServicioDeEmergencia,
+  tecnicoAsignadoAlServicio,
+  puedeEditarRegistrosEmergencia
 };

@@ -4,6 +4,7 @@ const verificarToken = require('../middleware/authMiddleware');
 const { permitirRoles } = require('../middleware/rbacMiddleware');
 const { requiereAlcance } = require('../utils/alcanceUsuario');
 const { ROLES_GESTION: ROLES_ADJUNTOS } = require('../utils/adjuntosEmergencia');
+const { ROLES_EDICION_EMERGENCIA } = require('../utils/registrosTecnico');
 const c = require('../controllers/emergenciasController');
 
 router.use(verificarToken);
@@ -23,9 +24,18 @@ router.get('/:id/archivos', c.listarArchivos);
 router.post('/:id/archivos', permitirRoles(...ROLES_ADJUNTOS), c.agregarArchivos);
 router.delete('/:id/archivos/:idVinculo', permitirRoles(...ROLES_ADJUNTOS), c.eliminarArchivo);
 
-router.get('/:id', permitirRoles('super_admin', 'admin', 'coordinador'), c.obtener);
+// Historial de cambios: abierto a quien ve la emergencia (el controlador aplica
+// la visibilidad del listado).
+router.get('/:id/historial', c.historial);
+
+// Editar: cualquier rol del módulo, en cualquier estado salvo cancelada (ver
+// utils/registrosTecnico.js, «EMERGENCIAS: edición abierta»). Crear sigue siendo
+// de los roles de gestión.
+router.get('/:id', permitirRoles(...ROLES_EDICION_EMERGENCIA), c.obtener);
 router.post('/', permitirRoles('super_admin', 'admin', 'coordinador'), c.crear);
-router.put('/:id', permitirRoles('super_admin', 'admin', 'coordinador'), c.actualizar);
+router.put('/:id', permitirRoles(...ROLES_EDICION_EMERGENCIA), c.actualizar);
+// Urgencia informativa: se cambia sola y en cualquier estado (utils/urgenciaAtencion.js).
+router.patch('/:id/urgencia', permitirRoles(...ROLES_EDICION_EMERGENCIA), c.cambiarUrgencia);
 router.delete('/:id', permitirRoles('super_admin'), c.eliminar);
 
 module.exports = router;

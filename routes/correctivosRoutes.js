@@ -23,6 +23,8 @@ router.delete('/:id/archivos/:idVinculo', permitirRoles(...ROLES_ADJUNTOS), c.el
 router.get('/:id', permitirRoles('super_admin', 'admin', 'coordinador'), c.obtener);
 router.post('/', permitirRoles('super_admin', 'admin', 'coordinador'), c.crear);
 router.put('/:id', permitirRoles('super_admin', 'admin', 'coordinador'), c.actualizar);
+// Urgencia informativa: se cambia sola y en cualquier estado (utils/urgenciaAtencion.js).
+router.patch('/:id/urgencia', permitirRoles('super_admin', 'admin', 'coordinador'), c.cambiarUrgencia);
 router.delete('/:id', permitirRoles('super_admin'), c.eliminar);
 
 module.exports = router;

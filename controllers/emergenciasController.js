@@ -9,8 +9,9 @@ const { sincronizarRecordatorioEmergencia, sincronizarRecordatorioServicio } = r
 const { paginar, nulosAlFinal } = require('../utils/paginacion');
 const { derivarEjecucion } = require('../utils/ejecucionFechas');
 const { validarConsistenciaAsignaciones } = require('../utils/asignacionesValidaciones');
-const { esServicioEditable, esEmergenciaCerrada } = require('../utils/estadoServicio');
+const { ESTADO_SERVICIO_CANCELADO } = require('../utils/estadoServicio');
 const { ESTADO_EMERGENCIA_INICIAL, ESTADOS_EMERGENCIA } = require('../utils/estadoAtencion');
+const { historialDeEmergencia } = require('../utils/historialCambios');
 const { whereFiltrosAtencion } = require('../utils/filtrosAtencion');
 const { whereServicioAsignadoSiTecnico } = require('../utils/visibilidadCalendario');
 const { subtipoPorDefectoDeModulo, clasificarTipoServicio } = require('../utils/clasificacionServicio');
@@ -25,6 +26,9 @@ const {
   ConfirmacionRequeridaError
 } = require('../utils/diasServicio');
 const { normalizarProgramacion } = require('../utils/programacionDias');
+const {
+  PRIORIDAD_SERVICIO, urgenciaParaAlta, urgenciaParaEdicion, rangoUrgencia, cambiarUrgenciaHandler
+} = require('../utils/urgenciaAtencion');
 
 // La emergencia se registra siempre sin costo (ver `crear`), así que en el alta
 // no interviene ningún rol de precio. Esta lista solo rige la EDICIÓN: si una
@@ -48,14 +52,67 @@ function whereEmergenciasVisibles(user) {
   return where;
 }
 
+/**
+ * «Foto» legible de una emergencia para la auditoría: los datos que se editan
+ * en su formulario, con los nombres ya resueltos (cliente, ascensor, archivos)
+ * y las fechas como YYYY-MM-DD. Se guarda antes y después de cada edición; el
+ * botón «Historial» compara una con otra (utils/historialCambios.js).
+ */
+async function fotoEmergencia(id, db = prisma) {
+  const em = await db.tbl_emergencias.findUnique({
+    where: { id },
+    select: {
+      id: true, id_servicio: true, id_cliente: true, id_ascensor: true,
+      motivo: true, nivel_urgencia: true, observaciones: true,
+      cliente: { select: { nombre: true } },
+      ascensor: { select: { codigo: true, edificio: { select: { nombre: true } } } },
+      archivos: {
+        where: { estado: 1 }, orderBy: [{ orden: 'asc' }, { id: 'asc' }],
+        select: { archivo: { select: { nombre_original: true } } }
+      },
+      servicio: {
+        select: {
+          fecha_programada: true, hora_programada: true, fecha_estimada_entrega: true,
+          dias: { where: { estado: 1 }, orderBy: { fecha: 'asc' }, select: { fecha: true } }
+        }
+      }
+    }
+  });
+  if (!em) return null;
+  const s = em.servicio;
+  const dias = s?.dias?.length
+    ? s.dias.map(d => ymdDeFecha(d.fecha))
+    : (s?.fecha_programada ? [ymdDeFecha(s.fecha_programada)] : []);
+  return {
+    id: em.id,
+    id_cliente: em.id_cliente,
+    cliente: em.cliente?.nombre || null,
+    id_ascensor: em.id_ascensor,
+    ascensor: [em.ascensor?.codigo, em.ascensor?.edificio?.nombre].filter(Boolean).join(' · ') || null,
+    motivo: em.motivo,
+    nivel_urgencia: em.nivel_urgencia,
+    dias_programados: dias,
+    hora_programada: s?.hora_programada || null,
+    fecha_estimada_entrega: s?.fecha_estimada_entrega ? ymdDeFecha(s.fecha_estimada_entrega) : null,
+    observaciones: em.observaciones || null,
+    adjuntos: em.archivos.map(a => a.archivo?.nombre_original).filter(Boolean)
+  };
+}
+
+/** Cancelada = el trabajo no se hizo: es lo único que ya no se edita. */
+function esEmergenciaCancelada(em) {
+  return em?.estado_emergencia === 'Cancelada' || em?.servicio?.estado_servicio === ESTADO_SERVICIO_CANCELADO;
+}
+
 // Devuelve una emergencia por id con la misma forma que una fila del listado
 // (incluye servicio + ejecución). Lo consume el frontend para abrir el modal de
 // edición desde la página del servicio (ServicioDetalle → /emergencias?edit=ID).
 const obtener = async (req, res) => {
   try {
     const id = Number(req.params.id);
+    // Misma visibilidad que el listado: el técnico solo abre las suyas.
     const em = await prisma.tbl_emergencias.findFirst({
-      where: { id, estado: 1 },
+      where: { ...whereEmergenciasVisibles(req.user), id },
       include: {
         cliente: true,
         ascensor: { include: { edificio: true } },
@@ -128,6 +185,8 @@ const ORDENES_EMERGENCIAS = {
   },
   estimada: dir => ({ servicio: { fecha_estimada_entrega: nulosAlFinal(dir) } }),
   estado: ordenPorCatalogo('estado_emergencia', ESTADOS_EMERGENCIA),
+  // En seguimiento → Cotizado → Aceptado; los valores anteriores, detrás.
+  urgencia: { select: { nivel_urgencia: true }, valor: e => rangoUrgencia('emergencia', e.nivel_urgencia) },
   servicio: dir => ({ servicio: { codigo: dir } }),
   // Técnicos asignados, unidos como en la celda.
   tecnico: {
@@ -270,7 +329,9 @@ const crear = async (req, res) => {
         hora_programada: horaProgramada,
         duracion_dias: fechasProgramacion ? fechasProgramacion.length : 1,
         fecha_estimada_entrega: fechaEstimadaEntrega,
-        prioridad: d.nivel_urgencia || 'alta',
+        // La urgencia es solo informativa (utils/urgenciaAtencion.js): ya no
+        // fija la prioridad del servicio.
+        prioridad: PRIORIDAD_SERVICIO.emergencia,
         // Asignado exige técnico Y fecha: aquí la fecha siempre se registra al
         // crear, así que basta con que venga algún técnico.
         estado_servicio: tecnicos.length > 0 ? 'Asignado' : 'Pendiente',
@@ -298,7 +359,7 @@ const crear = async (req, res) => {
         id_cliente: Number(d.id_cliente),
         id_ascensor: Number(d.id_ascensor),
         motivo: d.motivo,
-        nivel_urgencia: d.nivel_urgencia || 'alta',
+        nivel_urgencia: urgenciaParaAlta('emergencia', d.nivel_urgencia),
         // Luego lo mantiene al día el servicio (utils/estadoAtencion.js).
         estado_emergencia: ESTADO_EMERGENCIA_INICIAL,
         observaciones: d.observaciones || null,
@@ -343,7 +404,7 @@ const crear = async (req, res) => {
 
     await registrarAuditoria({
       id_usuario: req.user.id, entidad: 'tbl_emergencias', id_entidad: emergencia.id,
-      accion: 'CREATE', valor_nuevo: emergencia, ip: req.ip
+      accion: 'CREATE', valor_nuevo: (await fotoEmergencia(emergencia.id)) || emergencia, ip: req.ip
     });
     sincronizarRecordatorioEmergencia(emergencia.id).catch(err => console.error('Sync rec emergencia:', err));
     sincronizarRecordatorioServicio(servicio.id).catch(err => console.error('Sync rec servicio:', err));
@@ -358,19 +419,23 @@ const actualizar = async (req, res) => {
   try {
     const id = Number(req.params.id);
     const d = req.body;
+    // Cualquier rol que ve la emergencia la edita (ver utils/registrosTecnico.js,
+    // «EMERGENCIAS: edición abierta»); la visibilidad del listado acota al técnico
+    // a las suyas.
+    if (!await emergenciaVisible(req.user, id)) return res.status(404).json({ error: 'Emergencia no encontrada' });
     const previo = await prisma.tbl_emergencias.findUnique({
       where: { id },
       include: { servicio: { include: { ascensores: { where: { estado: 1 } } } } }
     });
     if (!previo) return res.status(404).json({ error: 'No encontrada' });
 
-    // No se edita una emergencia ya cerrada (ya generó cobro/factura).
-    if (esEmergenciaCerrada(previo.estado_emergencia)) {
-      return res.status(409).json({ error: 'La emergencia ya está cerrada y no se puede editar.' });
+    // Se edita en cualquier estado —también atendida, finalizada o ya cerrada—,
+    // salvo cancelada: ese trabajo no se hizo, y reprogramarla volvería a poner
+    // días en la agenda de un servicio muerto.
+    if (esEmergenciaCancelada(previo)) {
+      return res.status(409).json({ error: 'La emergencia está cancelada y no se puede editar.' });
     }
 
-    // El servicio vinculado debe estar en estado pre-ejecución para permitir
-    // cambios en cliente/ascensor/precio (rompería historial si está en campo).
     const servicioPrevio = previo.servicio;
     const cambiaServicio = (
       d.id_cliente !== undefined ||
@@ -378,13 +443,16 @@ const actualizar = async (req, res) => {
       d.precio_interno !== undefined ||
       d.sin_cobro !== undefined ||
       d.motivo !== undefined ||
-      d.nivel_urgencia !== undefined ||
+      // La urgencia no cuenta: es informativa y no viaja al servicio.
       d.moneda !== undefined ||
       d.requiere_factura !== undefined
     );
-    if (cambiaServicio && servicioPrevio && !esServicioEditable(servicioPrevio.estado_servicio)) {
+    // Con el servicio ya cotizado para cobro, la cotización es del cliente
+    // original: cambiarlo aquí dejaría el cobro a nombre de otro.
+    const clienteNuevo = d.id_cliente ? Number(d.id_cliente) : null;
+    if (clienteNuevo && servicioPrevio?.id_cotizacion && clienteNuevo !== servicioPrevio.id_cliente) {
       return res.status(409).json({
-        error: `El servicio asociado está en "${servicioPrevio.estado_servicio}" y no admite cambios. Solo es editable antes de salir a campo.`
+        error: 'El servicio de esta emergencia ya tiene una cotización de cobro: el cliente no se puede cambiar.'
       });
     }
 
@@ -398,7 +466,9 @@ const actualizar = async (req, res) => {
       ? (d.requiere_factura === true || d.requiere_factura === 1 || d.requiere_factura === '1' ? 1 : 0)
       : servicioPrevio?.requiere_factura;
     const nuevoMotivo = d.motivo ?? previo.motivo;
-    const nuevoNivel = d.nivel_urgencia ?? previo.nivel_urgencia;
+    const urgencia = urgenciaParaEdicion('emergencia', d.nivel_urgencia, previo.nivel_urgencia);
+    if (urgencia.error) return res.status(400).json({ error: urgencia.error });
+    const nuevoNivel = urgencia.valor;
     const nuevaMoneda = d.moneda ?? servicioPrevio?.moneda ?? 'PEN';
     const nuevoIdCliente = d.id_cliente ? Number(d.id_cliente) : (servicioPrevio?.id_cliente ?? previo.id_cliente);
     const nuevoIdAscensor = d.id_ascensor ? Number(d.id_ascensor) : (servicioPrevio?.id_ascensor ?? previo.id_ascensor);
@@ -436,6 +506,9 @@ const actualizar = async (req, res) => {
       }
     }
 
+    // Foto del «antes» para el historial, tomada justo antes de escribir.
+    const fotoPrevia = await fotoEmergencia(id);
+
     let emergenciaActualizada;
     try {
       emergenciaActualizada = await prisma.$transaction(async (tx) => {
@@ -461,7 +534,6 @@ const actualizar = async (req, res) => {
             id_cliente: nuevoIdCliente,
             titulo: `Emergencia – ${nuevoMotivo.substring(0, 80)}`,
             descripcion: nuevoMotivo,
-            prioridad: nuevoNivel,
             precio_interno: precioFinal,
             moneda: nuevaMoneda,
             sin_cobro: sinCobroNuevo,
@@ -524,7 +596,10 @@ const actualizar = async (req, res) => {
 
     await registrarAuditoria({
       id_usuario: req.user.id, entidad: 'tbl_emergencias', id_entidad: id,
-      accion: 'UPDATE', valor_anterior: previo, valor_nuevo: emergenciaActualizada, ip: req.ip
+      accion: 'UPDATE',
+      valor_anterior: fotoPrevia || previo,
+      valor_nuevo: (await fotoEmergencia(id)) || emergenciaActualizada,
+      ip: req.ip
     });
     sincronizarRecordatorioEmergencia(id).catch(err => console.error('Sync rec emergencia:', err));
     if (servicioPrevio) {
@@ -622,7 +697,29 @@ async function emergenciaVisible(user, id) {
 
 const { listarArchivos, agregarArchivos, eliminarArchivo } = adjuntos.handlers({ registroVisible: emergenciaVisible });
 
+// Cambio manual de la urgencia desde el listado, en cualquier estado.
+const cambiarUrgencia = cambiarUrgenciaHandler({
+  modulo: 'emergencia', tabla: 'tbl_emergencias', whereVisibles: whereEmergenciasVisibles
+});
+
+/**
+ * GET /emergencias/:id/historial — quién cambió qué y cuándo en la emergencia
+ * (sus datos y sus fotos/videos de contexto). Lo ve todo el que ve la
+ * emergencia; los registros de ejecución tienen su propio historial en el
+ * detalle del servicio (GET /servicios/:id/historial).
+ */
+const historial = async (req, res) => {
+  try {
+    const id = Number(req.params.id);
+    if (!await emergenciaVisible(req.user, id)) return res.status(404).json({ error: 'Emergencia no encontrada' });
+    res.json({ data: await historialDeEmergencia(id) });
+  } catch (err) {
+    console.error('[emergencias.historial]', err);
+    res.status(500).json({ error: 'Error al obtener el historial' });
+  }
+};
+
 module.exports = {
-  listar, obtener, crear, actualizar, eliminar,
+  listar, obtener, crear, actualizar, eliminar, cambiarUrgencia, historial,
   listarArchivos, agregarArchivos, eliminarArchivo
 };

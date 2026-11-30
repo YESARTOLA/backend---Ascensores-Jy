@@ -180,7 +180,9 @@ async function sincronizarRecordatorioEmergencia(emergenciaId) {
       titulo,
       descripcion,
       fecha_recordatorio: e.fecha_reporte || new Date(),
-      prioridad: e.nivel_urgencia === 'alta' ? 'alta' : (e.nivel_urgencia === 'baja' ? 'baja' : 'media'),
+      // Toda emergencia abierta es prioritaria: su «urgencia» es solo
+      // informativa (utils/urgenciaAtencion.js) y no decide la prioridad.
+      prioridad: 'alta',
       color: COLORES.emergencia
     }
   });

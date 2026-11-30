@@ -16,13 +16,34 @@ const prisma = require('../config/prisma');
 const { registrarActividadTecnico } = require('../utils/actividadTecnico');
 const { registrarAuditoria } = require('../utils/auditoria');
 const { esServicioPostRevision } = require('../utils/estadoServicio');
-const { esRolGestion, motivoBloqueo, expedienteCongelado } = require('../utils/registrosTecnico');
+const {
+  esRolGestion, motivoBloqueo, expedienteCongelado,
+  puedeEditarRegistrosEmergencia, SELECT_EMERGENCIA_PERMISO
+} = require('../utils/registrosTecnico');
 const { sincronizarRecordatorioObservaciones, crearAlertaObservacion, descartarAlertaObservacion, sincronizarRecordatorioCotizacionUrgente } = require('../utils/recordatoriosAuto');
 const {
   DESTINATARIOS_POR_DEFECTO, normalizarDestinatarios, etiquetasDestinatarios
 } = require('../utils/destinatariosAlerta');
 
 const ROLES_ATIENDEN = ['super_admin', 'admin', 'coordinador'];
+
+// Lo que se carga del servicio para decidir permisos.
+const SERVICIO_PERMISO = {
+  select: {
+    estado_servicio: true,
+    asignaciones: { where: { estado: 1 }, select: { id_tecnico: true } },
+    emergencia: SELECT_EMERGENCIA_PERMISO
+  }
+};
+
+/**
+ * Emergencia: cualquier rol del módulo registra, corrige y elimina
+ * observaciones en cualquier estado (utils/registrosTecnico.js). Contabilidad
+ * queda fuera porque no ve las observaciones técnicas.
+ */
+function edicionAbiertaEmergencia(user, servicio) {
+  return user?.rol_codigo !== 'contabilidad' && puedeEditarRegistrosEmergencia(user, servicio);
+}
 
 async function tecnicoEstaAsignado(idServicio, idTecnico) {
   if (!idTecnico) return false;
@@ -82,14 +103,18 @@ const crear = async (req, res) => {
     if (!texto) return res.status(400).json({ error: 'El texto de la observación es obligatorio' });
     if (texto.length > 5000) return res.status(400).json({ error: 'La observación excede 5000 caracteres' });
 
-    const servicio = await prisma.tbl_servicios_proyectos.findUnique({ where: { id: idServicio } });
+    const servicio = await prisma.tbl_servicios_proyectos.findUnique({
+      where: { id: idServicio },
+      include: { asignaciones: { where: { estado: 1 } }, emergencia: SELECT_EMERGENCIA_PERMISO }
+    });
     if (!servicio || servicio.estado !== 1) return res.status(404).json({ error: 'Servicio no encontrado' });
 
     // Mismo gate que guías de salida: a partir de "En revisión administrativa"
     // (y todo el flujo posterior) no se aceptan nuevas observaciones técnicas,
     // salvo de Administración (ver utils/registrosTecnico.js). El predicado deja
-    // pasar "Finalizado" para regularización.
-    if (expedienteCongelado(req.user, servicio.estado_servicio)) {
+    // pasar "Finalizado" para regularización. En una emergencia no hay corte.
+    const abierta = edicionAbiertaEmergencia(req.user, servicio);
+    if (!abierta && expedienteCongelado(req.user, servicio.estado_servicio)) {
       return res.status(400).json({
         error: `El servicio está ${servicio.estado_servicio}: no se pueden registrar observaciones técnicas`
       });
@@ -97,7 +122,7 @@ const crear = async (req, res) => {
 
     // Registran: los técnicos asignados y los roles que gestionan el expediente
     // del servicio (incluida coordinación, que revisa el material del técnico).
-    if (!esRolGestion(req.user)) {
+    if (!abierta && !esRolGestion(req.user)) {
       if (req.user.rol_codigo !== 'tecnico') {
         return res.status(403).json({ error: 'Solo los técnicos asignados pueden registrar observaciones' });
       }
@@ -140,7 +165,7 @@ const crear = async (req, res) => {
       id_usuario: req.user.id, entidad: 'tbl_servicios_observaciones', id_entidad: obs.id,
       accion: 'CREATE',
       valor_nuevo: {
-        id_servicio: idServicio, texto: texto.slice(0, 200), genera_alerta: generaAlerta,
+        id_servicio: idServicio, texto, id_archivo: idArchivo, genera_alerta: generaAlerta,
         destinatarios_alerta: etiquetasDestinatarios(destinosFinales).join(', ') || null
       },
       ip: req.ip
@@ -212,16 +237,17 @@ const actualizar = async (req, res) => {
   try {
     const id = Number(req.params.id);
     const previa = await prisma.tbl_servicios_observaciones.findUnique({
-      where: { id }, include: { servicio: { select: { estado_servicio: true } } }
+      where: { id }, include: { servicio: SERVICIO_PERMISO }
     });
     if (!previa || previa.estado !== 1) return res.status(404).json({ error: 'Observación no encontrada' });
 
     const gestiona = esRolGestion(req.user);
     const esAutorTecnico = req.user.rol_codigo === 'tecnico' && previa.registrada_por === req.user.id;
-    if (!gestiona && !esAutorTecnico) {
+    if (edicionAbiertaEmergencia(req.user, previa.servicio)) {
+      // Emergencia: cualquier rol del módulo y en cualquier estado.
+    } else if (!gestiona && !esAutorTecnico) {
       return res.status(403).json({ error: 'No tiene permiso para editar esta observación' });
-    }
-    if (gestiona) {
+    } else if (gestiona) {
       const bloqueo = motivoBloqueo(req.user, previa.servicio, 'editar observaciones');
       if (bloqueo) return res.status(400).json({ error: bloqueo });
     } else if (esServicioPostRevision(previa.servicio?.estado_servicio)) {
@@ -258,16 +284,20 @@ const actualizar = async (req, res) => {
 
 const eliminar = async (req, res) => {
   try {
-    if (!esRolGestion(req.user)) {
-      return res.status(403).json({ error: 'No tiene permiso para eliminar observaciones' });
-    }
     const id = Number(req.params.id);
     const previa = await prisma.tbl_servicios_observaciones.findUnique({
-      where: { id }, include: { servicio: { select: { estado_servicio: true } } }
+      where: { id }, include: { servicio: SERVICIO_PERMISO }
     });
     if (!previa || previa.estado !== 1) return res.status(404).json({ error: 'Observación no encontrada' });
-    const bloqueoEliminar = motivoBloqueo(req.user, previa.servicio, 'eliminar observaciones');
-    if (bloqueoEliminar) return res.status(400).json({ error: bloqueoEliminar });
+    // Emergencia: cualquier rol del módulo y en cualquier estado. Resto: los
+    // roles de gestión, hasta la revisión administrativa (salvo Administración).
+    if (!edicionAbiertaEmergencia(req.user, previa.servicio)) {
+      if (!esRolGestion(req.user)) {
+        return res.status(403).json({ error: 'No tiene permiso para eliminar observaciones' });
+      }
+      const bloqueoEliminar = motivoBloqueo(req.user, previa.servicio, 'eliminar observaciones');
+      if (bloqueoEliminar) return res.status(400).json({ error: bloqueoEliminar });
+    }
     await prisma.tbl_servicios_observaciones.update({
       where: { id },
       data: { estado: 0, user_id_modification: req.user.id, date_time_modification: new Date() }

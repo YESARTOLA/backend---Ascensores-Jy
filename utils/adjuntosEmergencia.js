@@ -5,6 +5,7 @@
  * utils/adjuntosRegistro.js; aquí solo se fija la tabla puente y su FK.
  */
 const { crearAdjuntosRegistro } = require('./adjuntosRegistro');
+const { ROLES_EDICION_EMERGENCIA } = require('./registrosTecnico');
 
 module.exports = crearAdjuntosRegistro({
   modelo: 'tbl_emergencias_archivos',
@@ -13,5 +14,8 @@ module.exports = crearAdjuntosRegistro({
   max: Number(process.env.EMERGENCIA_MAX_ADJUNTOS) || 20,
   porRegistro: 'por emergencia',
   noEncontrado: 'Emergencia no encontrada',
-  log: 'emergencias'
+  log: 'emergencias',
+  // La emergencia la edita cualquier rol que la ve (ver utils/registrosTecnico.js);
+  // el técnico solo alcanza las suyas por la visibilidad del módulo.
+  rolesGestion: ROLES_EDICION_EMERGENCIA
 });

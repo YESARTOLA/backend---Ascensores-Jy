@@ -50,24 +50,35 @@ router.get('/:idServicio/observaciones', obs.listar);
 router.post('/:idServicio/observaciones', obs.crear);
 router.patch('/observaciones/:id/atender', obs.atender);
 router.patch('/observaciones/:id', obs.actualizar);
-router.delete('/observaciones/:id', permitirRoles('super_admin', 'admin', 'coordinador'), obs.eliminar);
+// En una emergencia también la elimina el técnico asignado (el controlador decide).
+router.delete('/observaciones/:id', permitirRoles('super_admin', 'admin', 'coordinador', 'tecnico'), obs.eliminar);
 
 // Orden de trabajo: se sube durante la ejecución, junto a la guía de salida. El
 // handler aplica el mismo permiso refinado que las guías para el rol `tecnico`.
-router.put('/:id/ot', permitirRoles('super_admin', 'admin', 'coordinador', 'tecnico'), c.guardarOt);
-router.delete('/:id/ot', permitirRoles('super_admin', 'admin', 'coordinador', 'tecnico'), c.eliminarOt);
+//
+// Contabilidad entra por las EMERGENCIAS, que edita cualquier rol del módulo
+// (utils/registrosTecnico.js → puedeEditarRegistrosEmergencia). En el resto de
+// servicios el controlador la sigue rechazando.
+router.put('/:id/ot', permitirRoles('super_admin', 'admin', 'coordinador', 'tecnico', 'contabilidad'), c.guardarOt);
+router.delete('/:id/ot', permitirRoles('super_admin', 'admin', 'coordinador', 'tecnico', 'contabilidad'), c.eliminarOt);
 // Corrección del informe de cierre del técnico (observaciones y descargo).
-// El controlador aplica el corte en la revisión administrativa.
-router.patch('/:id/informe-tecnico', permitirRoles('super_admin', 'admin', 'coordinador'), c.actualizarInformeTecnico);
+// El controlador aplica el corte en la revisión administrativa (en una
+// emergencia, abierto a todos sus roles y en cualquier estado).
+router.patch('/:id/informe-tecnico', permitirRoles('super_admin', 'admin', 'coordinador', 'tecnico', 'contabilidad'), c.actualizarInformeTecnico);
+
+// Historial de cambios de una sección del detalle (?seccion=guias|ot|evidencias|
+// observaciones|checklist|informe). Abierto a quien ve el servicio.
+router.get('/:id/historial', c.historial);
 
 // Gestión de guías de salida. El handler aplica el permiso refinado para
 // `tecnico` (solo responsable_documentacion o único técnico). Eliminar queda
 // restringido a super_admin/admin.
-router.post('/:id/guias', permitirRoles('super_admin', 'admin', 'coordinador', 'tecnico'), c.crearGuia);
-router.put('/:id/guias/:guiaId', permitirRoles('super_admin', 'admin', 'coordinador', 'tecnico'), c.actualizarGuia);
+router.post('/:id/guias', permitirRoles('super_admin', 'admin', 'coordinador', 'tecnico', 'contabilidad'), c.crearGuia);
+router.put('/:id/guias/:guiaId', permitirRoles('super_admin', 'admin', 'coordinador', 'tecnico', 'contabilidad'), c.actualizarGuia);
 // Coordinación revisa la documentación del técnico antes de pasarla a
 // Administración: también retira una guía cargada por error. El controlador
 // mantiene el corte en la revisión administrativa.
-router.delete('/:id/guias/:guiaId', permitirRoles('super_admin', 'admin', 'coordinador'), c.eliminarGuia);
+// En una emergencia la elimina también el técnico asignado o Contabilidad.
+router.delete('/:id/guias/:guiaId', permitirRoles('super_admin', 'admin', 'coordinador', 'tecnico', 'contabilidad'), c.eliminarGuia);
 
 module.exports = router;

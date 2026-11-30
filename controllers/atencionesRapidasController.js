@@ -270,8 +270,9 @@ const convertir = async (req, res) => {
           usuarioId: req.user.id,
           datosModulo: {
             motivo: at.mensaje_rapido || at.tipo_solicitud,
-            falla: at.mensaje_rapido || at.tipo_solicitud,
-            nivel_urgencia: at.nivel_urgencia,
+            falla: at.mensaje_rapido || at.tipo_solicitud
+            // Sin urgencia: la de emergencias/correctivos es informativa y no
+            // equivale al nivel de la atención; nace con la inicial del módulo.
           },
           origenEtiqueta: `conversión de atención rápida #${id}`
         });

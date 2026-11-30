@@ -56,6 +56,21 @@ const includeRel = {
   usuario_destino: { select: { id: true, nombres: true } }
 };
 
+// El listado además trae los ascensores del cobro (de su servicio o de su plan)
+// para mostrarlos bajo «Vinculado a» y buscarlos. Solo aquí: el resto de
+// endpoints guardan la fila en auditoría y no necesitan ese peso.
+const ASCENSORES_VINCULO = { where: { estado: 1 }, select: { ascensor: { select: { id: true, codigo: true, ubicacion: true } } } };
+const includeListado = {
+  ...includeRel,
+  cobro: {
+    include: {
+      cliente: true,
+      servicio: { include: { ascensores: ASCENSORES_VINCULO } },
+      mantenimiento_plan: { select: { id: true, ascensores: ASCENSORES_VINCULO } }
+    }
+  }
+};
+
 // Quién ve qué vive en utils/visibilidadRecordatorios.js (compartido con el
 // Calendario). Aquí solo se elige la bandeja: la agenda propia o los
 // registrados para otra persona.
@@ -154,6 +169,22 @@ function etiquetaVinculo(r) {
   return null;
 }
 
+// Ascensores a los que apunta un recordatorio: los del servicio, los del plan,
+// el de la emergencia o los del cobro (sin repetir). Los muestra la tabla bajo
+// «Vinculado a» y entran en el buscador. Se calcula sobre la fila SIN sanear:
+// el código del ascensor no es dato financiero aunque el cobro se oculte.
+function ascensoresVinculados(r) {
+  const lista = [
+    ...(r.servicio?.ascensores || []).map(sa => sa.ascensor),
+    ...(r.mantenimiento_plan?.ascensores || []).map(pa => pa.ascensor),
+    r.emergencia?.ascensor,
+    ...(r.cobro?.servicio?.ascensores || []).map(sa => sa.ascensor),
+    ...(r.cobro?.mantenimiento_plan?.ascensores || []).map(pa => pa.ascensor)
+  ].filter(Boolean);
+  const porId = new Map(lista.map(a => [a.id, { id: a.id, codigo: a.codigo, ubicacion: a.ubicacion || null }]));
+  return [...porId.values()];
+}
+
 /**
  * Columnas ordenables del listado (claves = `campo` de las cabeceras en
  * pages/Recordatorios.jsx). «persona» es «Registrado por» en la agenda propia
@@ -180,8 +211,11 @@ function ordenesRecordatorios(user, vista) {
 
 const listar = async (req, res) => {
   try {
-    const { tipo, estado_recordatorio, prioridad, id_cliente, desde, hasta, q, origen, vista } = req.query;
+    const { tipo, estado_recordatorio, prioridad, id_cliente, id_ascensor, desde, hasta, q, origen, vista } = req.query;
     const filtros = { estado: 1 };
+    // Cliente y ascensor son OR sobre los vínculos del recordatorio: van en AND
+    // entre sí para que uno no pise al otro.
+    const vinculos = [];
     if (tipo) filtros.tipo = tipo;
     if (estado_recordatorio) filtros.estado_recordatorio = estado_recordatorio;
     if (prioridad) filtros.prioridad = prioridad;
@@ -193,20 +227,33 @@ const listar = async (req, res) => {
     }
     if (id_cliente) {
       const idC = Number(id_cliente);
-      filtros.OR = [
+      vinculos.push({ OR: [
         { servicio: { id_cliente: idC } },
         { mantenimiento_plan: { id_cliente: idC } },
         { emergencia: { id_cliente: idC } },
         { cobro: { id_cliente: idC } }
-      ];
+      ] });
     }
+    // Ascensor: por el servicio, el plan, la emergencia o el cobro vinculados
+    // (un servicio o plan puede cubrir varios ascensores).
+    if (id_ascensor) {
+      const idA = Number(id_ascensor);
+      const cubre = { ascensores: { some: { id_ascensor: idA, estado: 1 } } };
+      vinculos.push({ OR: [
+        { servicio: cubre },
+        { mantenimiento_plan: cubre },
+        { emergencia: { OR: [{ id_ascensor: idA }, { servicio: cubre }] } },
+        { cobro: { OR: [{ servicio: cubre }, { mantenimiento_plan: cubre }] } }
+      ] });
+    }
+    if (vinculos.length) filtros.AND = vinculos;
 
     const where = andWhere(filtros, whereVisible(req.user, vista));
 
     // El más reciente arriba: orden por fecha del recordatorio, descendente.
     let list = await prisma.tbl_recordatorios.findMany({
       where,
-      include: includeRel,
+      include: includeListado,
       orderBy: [{ fecha_recordatorio: 'desc' }, { id: 'desc' }],
       take: req.query.page ? undefined : 500
     });
@@ -219,6 +266,8 @@ const listar = async (req, res) => {
           r.servicio?.codigo, r.servicio?.cliente?.nombre,
           r.mantenimiento_plan?.cliente?.nombre,
           r.emergencia?.cliente?.nombre,
+          // Código y ubicación de los ascensores vinculados.
+          ...ascensoresVinculados(r).flatMap(a => [a.codigo, a.ubicacion]),
           r.cobro?.cliente?.nombre,
           r.usuario_destino?.nombres
         ].filter(Boolean).join(' ').toLowerCase();
@@ -226,7 +275,7 @@ const listar = async (req, res) => {
       });
     }
 
-    let filas = list.map(r => sanearRecordatorio(r, req.user));
+    let filas = list.map(r => ({ ...sanearRecordatorio(r, req.user), ascensores_vinculados: ascensoresVinculados(r) }));
     // Ordenar por «Registrado por» exige el autor de todas las filas; si no,
     // basta con el de la página.
     if (req.query.sort === 'persona' && vista !== 'enviados') filas = await conAutor(filas);

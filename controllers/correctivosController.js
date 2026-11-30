@@ -6,7 +6,8 @@
  * heredar el flujo de asignaciones / evidencias / cobro.
  *
  * Diferencias frente a Emergencias:
- *   - nivel_urgencia default = 'media' (no 'alta')
+ *   - urgencia: Urgente / Programación / Importación, solo informativa
+ *     (utils/urgenciaAtencion.js); por defecto «Programación»
  *   - estado_correctivo: En atención / Atendido / Cancelado, derivado del
  *     servicio igual que el de la emergencia (utils/estadoAtencion.js)
  *   - El tipo de servicio se busca/crea por categoría = 'Correctivo'
@@ -38,6 +39,9 @@ const { validarConsistenciaAsignaciones } = require('../utils/asignacionesValida
 const { esServicioEditable, esCorrectivoCerrado } = require('../utils/estadoServicio');
 const { ESTADO_CORRECTIVO_INICIAL, ESTADOS_CORRECTIVO } = require('../utils/estadoAtencion');
 const { whereFiltrosAtencion } = require('../utils/filtrosAtencion');
+const {
+  PRIORIDAD_SERVICIO, urgenciaParaAlta, urgenciaParaEdicion, rangoUrgencia, cambiarUrgenciaHandler
+} = require('../utils/urgenciaAtencion');
 const adjuntos = require('../utils/adjuntosCorrectivo');
 const { INCLUDE_ADJUNTOS, COUNT_ADJUNTOS, vincularAdjuntosEnTx, bajaAdjuntosEnTx } = adjuntos;
 const { whereServicioAsignadoSiTecnico } = require('../utils/visibilidadCalendario');
@@ -150,6 +154,8 @@ const ORDENES_CORRECTIVOS = {
   },
   estimada: dir => ({ servicio: { fecha_estimada_entrega: nulosAlFinal(dir) } }),
   estado: ordenPorCatalogo('estado_correctivo', ESTADOS_CORRECTIVO),
+  // Urgente → Programación → Importación; los valores anteriores, detrás.
+  urgencia: { select: { nivel_urgencia: true }, valor: c => rangoUrgencia('correctivo', c.nivel_urgencia) },
   servicio: dir => ({ servicio: { codigo: dir } }),
   // Técnicos asignados, unidos como en la celda.
   tecnico: {
@@ -282,7 +288,7 @@ const crear = async (req, res) => {
       return res.status(400).json({ error: 'No hay un subtipo de servicio vinculado al módulo Correctivos. Créelo en Tipos de servicio.' });
     }
     const { tipo_registro: tipoRegistroCor } = clasificarTipoServicio(tipoCorrectivo);
-    const nivelUrgencia = d.nivel_urgencia || 'media';
+    const nivelUrgencia = urgenciaParaAlta('correctivo', d.nivel_urgencia);
     // Contacto en sitio y cuarto de máquinas heredados de la ficha del ascensor.
     const datosSitio = await datosSitioParaServicio(prisma, [d.id_ascensor], d);
 
@@ -299,7 +305,9 @@ const crear = async (req, res) => {
         hora_programada: horaProgramada,
         duracion_dias: fechasProgramacion ? fechasProgramacion.length : 1,
         fecha_estimada_entrega: fechaEstimadaEntrega,
-        prioridad: nivelUrgencia,
+        // La urgencia es solo informativa (utils/urgenciaAtencion.js): ya no
+        // fija la prioridad del servicio.
+        prioridad: PRIORIDAD_SERVICIO.correctivo,
         // Asignado exige técnico Y fecha: aquí la fecha siempre se registra al
         // crear, así que basta con que venga algún técnico.
         estado_servicio: tecnicos.length > 0 ? 'Asignado' : 'Pendiente',
@@ -404,7 +412,7 @@ const actualizar = async (req, res) => {
       d.precio_interno !== undefined ||
       d.sin_cobro !== undefined ||
       d.falla !== undefined ||
-      d.nivel_urgencia !== undefined ||
+      // La urgencia no cuenta: es informativa y no viaja al servicio.
       d.moneda !== undefined ||
       d.requiere_factura !== undefined
     );
@@ -432,7 +440,9 @@ const actualizar = async (req, res) => {
         ? (d.requiere_factura === true || d.requiere_factura === 1 || d.requiere_factura === '1' ? 1 : 0)
         : servicioPrevio?.requiere_factura);
     const nuevaFalla = d.falla ?? previo.falla;
-    const nuevoNivel = d.nivel_urgencia ?? previo.nivel_urgencia;
+    const urgencia = urgenciaParaEdicion('correctivo', d.nivel_urgencia, previo.nivel_urgencia);
+    if (urgencia.error) return res.status(400).json({ error: urgencia.error });
+    const nuevoNivel = urgencia.valor;
     const nuevaMoneda = d.moneda ?? servicioPrevio?.moneda ?? 'PEN';
     const nuevoIdCliente = d.id_cliente ? Number(d.id_cliente) : (servicioPrevio?.id_cliente ?? previo.id_cliente);
     const nuevoIdAscensor = d.id_ascensor ? Number(d.id_ascensor) : (servicioPrevio?.id_ascensor ?? previo.id_ascensor);
@@ -494,7 +504,6 @@ const actualizar = async (req, res) => {
             id_cliente: nuevoIdCliente,
             titulo: `Correctivo – ${nuevaFalla.substring(0, 80)}`,
             descripcion: nuevaFalla,
-            prioridad: nuevoNivel,
             precio_interno: precioFinal,
             moneda: nuevaMoneda,
             sin_cobro: sinCobroNuevo,
@@ -642,7 +651,12 @@ async function correctivoVisible(user, id) {
 
 const { listarArchivos, agregarArchivos, eliminarArchivo } = adjuntos.handlers({ registroVisible: correctivoVisible });
 
+// Cambio manual de la urgencia desde el listado, en cualquier estado.
+const cambiarUrgencia = cambiarUrgenciaHandler({
+  modulo: 'correctivo', tabla: 'tbl_correctivos', whereVisibles: whereCorrectivosVisibles
+});
+
 module.exports = {
-  listar, obtener, crear, actualizar, eliminar,
+  listar, obtener, crear, actualizar, eliminar, cambiarUrgencia,
   listarArchivos, agregarArchivos, eliminarArchivo
 };

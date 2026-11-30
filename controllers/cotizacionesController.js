@@ -15,6 +15,7 @@ const { clasificarTipoServicio } = require('../utils/clasificacionServicio');
 const { estaServicioFinalizado, ESTADO_SERVICIO_CANCELADO } = require('../utils/estadoServicio');
 const configuracion = require('../utils/configuracion');
 const { resolverIdEmpresaEmisora } = require('../utils/empresaEmisora');
+const { normalizarMoneda } = require('../utils/catalogosBancarios');
 const { ESTADO_FACTURACION_SIN } = require('../utils/estadoFactura');
 const { ESTADO_LEAD_COTIZADO, ESTADO_LEAD_INGRESADO, ESTADO_LEAD_DESCARTADO } = require('../utils/estadoLead');
 const { bajaArchivoEnTx, purgarObjetosWasabi, bajaServicioCascadaEnTx, liberarTecnicos } = require('../utils/reversionEliminacion');
@@ -1073,6 +1074,29 @@ const actualizarVersion = async (req, res) => {
       nuevaEmpresaEmisora = r.id;
     }
 
+    // Moneda (soles / dólares): solo se toca si el cliente la envía. No se
+    // convierten importes: los precios quedan expresados en la moneda elegida.
+    // Se puede cambiar mientras la cotización no haya generado servicio. En una
+    // renegociación (ya aprobada y reabierta), el servicio, su cobro, sus abonos
+    // y facturas ya están en la moneda original y la re-aprobación los
+    // conserva: cambiarla ahí mezclaría monedas en un mismo cobro.
+    let nuevaMoneda = version.moneda;
+    if (d.moneda != null && d.moneda !== '') {
+      nuevaMoneda = normalizarMoneda(d.moneda);
+      if (!nuevaMoneda) return res.status(400).json({ error: 'Moneda no válida' });
+      if (nuevaMoneda !== version.moneda) {
+        const servicioGenerado = await prisma.tbl_servicios_proyectos.findFirst({
+          where: { id_cotizacion: id, estado: 1 },
+          select: { codigo: true }
+        });
+        if (servicioGenerado) {
+          return res.status(400).json({
+            error: `No se puede cambiar la moneda en una renegociación: el servicio ${servicioGenerado.codigo} y su cobro ya están en ${version.moneda}.`
+          });
+        }
+      }
+    }
+
     // Manejo del plan de cuotas: opcional. Solo se toca si el cliente envía el campo.
     let nuevoTieneCuotas = version.tiene_cuotas;
     let nuevoPlanCuotas = version.plan_cuotas;
@@ -1107,7 +1131,7 @@ const actualizarVersion = async (req, res) => {
 
     const actualizada = await prisma.$transaction(async (tx) => {
       const dataUpdate = {
-        moneda: d.moneda ?? version.moneda,
+        moneda: nuevaMoneda,
         observaciones: d.observaciones ?? version.observaciones,
         terminos: d.terminos ?? version.terminos,
         // Solo se toca si el cliente la envía; vaciarla ('') la borra.
