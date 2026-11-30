@@ -3,7 +3,8 @@ const { ESTADO_EVENTO_PROGRAMADO } = require('../utils/estadoEvento');
 const { puedeVerFinanzasReq } = require('../utils/visibilidadFinanzas');
 const { generarCodigoServicio } = require('../utils/codigoServicio');
 const { datosSitioParaServicio } = require('../utils/datosSitioAscensor');
-const { paginar } = require('../utils/paginacion');
+const { paginar, nulosAlFinal } = require('../utils/paginacion');
+const { ordenPorUsuario } = require('../utils/ordenColumnas');
 const { parseYMDLima, combinarFechaHoraLima, ymdLima } = require('../utils/tiempo');
 const { colorPorTipo } = require('../utils/visibilidadCalendario');
 const { sincronizarRecordatorioServicio } = require('../utils/recordatoriosAuto');
@@ -249,33 +250,80 @@ const INCLUDE_LISTA = {
 };
 
 // Resuelve el nombre amigable del rol histórico desde tbl_roles para no
-// hardcodear etiquetas en el frontend. Devuelve filas nuevas con
-// `rol_nombre_registrador`.
-async function conNombreRolRegistrador(leads) {
+// hardcodear etiquetas en el frontend. `conNombreRolRegistrador` devuelve filas
+// nuevas con `rol_nombre_registrador`; el orden de la columna «Rol» usa el mismo
+// mapa y la misma regla.
+async function mapaNombresRol(leads) {
   const codigosRol = [...new Set(
     leads.map(l => l.rol_codigo_registrador).filter(Boolean)
   )];
-  const rolesMap = codigosRol.length === 0
+  return codigosRol.length === 0
     ? new Map()
     : new Map((await prisma.tbl_roles.findMany({
         where: { codigo: { in: codigosRol } },
         select: { codigo: true, nombre: true }
       })).map(r => [r.codigo, r.nombre]));
-
-  return leads.map(l => ({
-    ...l,
-    rol_nombre_registrador: l.rol_codigo_registrador ? (rolesMap.get(l.rol_codigo_registrador) || l.rol_codigo_registrador) : null
-  }));
 }
+
+const nombreRolRegistrador = (lead, rolesMap) =>
+  lead.rol_codigo_registrador ? (rolesMap.get(lead.rol_codigo_registrador) || lead.rol_codigo_registrador) : null;
+
+async function conNombreRolRegistrador(leads) {
+  const rolesMap = await mapaNombresRol(leads);
+  return leads.map(l => ({ ...l, rol_nombre_registrador: nombreRolRegistrador(l, rolesMap) }));
+}
+
+// --- Orden por columna del listado (claves = ?sort= de pages/Leads.jsx) ---
+// Las relaciones son opcionales: se ordenan en memoria para que los leads sin
+// ubicación, cliente, vendedora… queden al final en ambos sentidos (en la base
+// irían primero al ordenar descendente).
+const porRelacion = (rel, campo) => ({
+  select: { [rel]: { select: { [campo]: true } } },
+  valor: l => l[rel]?.[campo]
+});
+
+// Estado y referencia de pago por su posición en el catálogo (el orden del
+// selector), no alfabético.
+const porCatalogo = (campo, lista, siVacio = null) => ({
+  select: { [campo]: true },
+  valor: l => {
+    const v = l[campo] || siVacio;
+    if (!v) return null;
+    const i = lista.indexOf(v);
+    return i >= 0 ? i : lista.length;
+  }
+});
+
+const ORDENES_LEADS = {
+  // Celdas apiladas: se ordena por el dato de arriba (contacto / proyecto).
+  contacto: dir => ({ nombre_contacto: dir }),
+  proyecto: dir => ({ nombre_proyecto: nulosAlFinal(dir) }),
+  ubicacion: porRelacion('ubigeo', 'distrito'),
+  canal: dir => ({ canal: nulosAlFinal(dir) }),
+  servicio: porRelacion('tipo_servicio', 'nombre'),
+  cliente: porRelacion('cliente', 'nombre'),
+  vendedor: porRelacion('vendedor', 'nombres'),
+  buen_pagador: porCatalogo('buen_pagador', ESTADOS_BUEN_PAGADOR, BUEN_PAGADOR_SIN_CALIFICAR),
+  estado: porCatalogo('estado_lead', ESTADOS_LEAD),
+  registrado: dir => ({ date_time_registration: nulosAlFinal(dir) }),
+  registrado_por: ordenPorUsuario('user_id_registration'),
+  rol: {
+    select: { rol_codigo_registrador: true },
+    preparar: mapaNombresRol,
+    valor: nombreRolRegistrador
+  }
+};
 
 const listar = async (req, res) => {
   try {
     // Alcance por usuario: la Vendedora solo ve los leads que tiene asignados.
+    // El orden se aplica sobre este mismo `where` (también el de memoria).
     const where = conAlcance(construirWhereLeads(req.query), leadAlcanceWhere(req.user));
     const result = await paginar(
       prisma.tbl_leads,
       { where, orderBy: { id: 'desc' }, include: INCLUDE_LISTA },
-      req.query
+      req.query,
+      { ordenes: ORDENES_LEADS }
     );
 
     const data = (await conNombreRolRegistrador(result.data)).map(l => ({

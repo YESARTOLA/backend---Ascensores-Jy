@@ -2,10 +2,10 @@ const prisma = require('../config/prisma');
 const { generarCodigoServicio } = require('../utils/codigoServicio');
 const { resolverGratuidad } = require('../utils/gratuidadServicio');
 const { datosSitioParaServicio } = require('../utils/datosSitioAscensor');
-const { paginar } = require('../utils/paginacion');
+const { paginar, nulosAlFinal } = require('../utils/paginacion');
 const { parseYMDLima } = require('../utils/tiempo');
 const { registrarAuditoria } = require('../utils/auditoria');
-const { esAtencionRapidaConvertida } = require('../utils/estadoServicio');
+const { esAtencionRapidaConvertida, ESTADOS_ATENCION_RAPIDA } = require('../utils/estadoServicio');
 const { replicarEnModulo } = require('../utils/replicarEnModulo');
 const { clasificarTipoServicio } = require('../utils/clasificacionServicio');
 const { visibilidadPorAscensorWhere, aplicarVisibilidadWhere } = require('../utils/visibilidadEdificio');
@@ -20,6 +20,41 @@ const TIPO_EVENTO_POR_MODULO = {
   emergencia: 'emergencia',
   correctivo: 'correctivo',
   mantenimiento: 'mantenimiento'
+};
+
+// ---- Orden por columna del listado ----
+
+// Niveles de NIVELES_URGENCIA (pages/AtencionesRapidas.jsx) de menor a mayor
+// gravedad: el ascendente va del seguimiento a lo más urgente, como la
+// urgencia/prioridad en Servicios y Reportes.
+const NIVELES_URGENCIA = ['seguimiento', 'baja', 'media', 'alta'];
+
+// Urgencia y estado se ordenan por su catálogo, no alfabéticamente.
+const ordenPorCatalogo = (campo, catalogo) => ({
+  select: { [campo]: true },
+  valor: r => {
+    if (!r[campo]) return null;
+    const i = catalogo.indexOf(r[campo]);
+    return i >= 0 ? i : catalogo.length;
+  }
+});
+
+// Claves = `campo` de cada <ThOrden> en pages/AtencionesRapidas.jsx.
+// Mensaje y tipo son texto libre que al editar puede quedar en '' (la celda
+// muestra «—»): se ordenan en memoria para que esos vacíos vayan al final como
+// los null, cosa que el orden de la base no hace.
+const ORDENES_ATENCIONES = {
+  contacto: dir => ({ nombre_contacto: dir }),
+  mensaje: { select: { mensaje_rapido: true }, valor: a => a.mensaje_rapido },
+  tipo: { select: { tipo_solicitud: true }, valor: a => a.tipo_solicitud },
+  // Como la celda: el usuario responsable o, en registros antiguos, el texto.
+  responsable: {
+    select: { responsable: true, responsable_usuario: { select: { nombres: true } } },
+    valor: a => a.responsable_usuario?.nombres || a.responsable
+  },
+  urgencia: ordenPorCatalogo('nivel_urgencia', NIVELES_URGENCIA),
+  estado: ordenPorCatalogo('estado_atencion', ESTADOS_ATENCION_RAPIDA),
+  registrada: dir => ({ date_time_registration: nulosAlFinal(dir) })
 };
 
 const listar = async (req, res) => {
@@ -53,7 +88,8 @@ const listar = async (req, res) => {
     const result = await paginar(
       prisma.tbl_atenciones_rapidas,
       { where, orderBy: { id: 'desc' }, include: { cliente: true, ascensor: true, responsable_usuario: { select: { id: true, nombres: true } } } },
-      req.query
+      req.query,
+      { ordenes: ORDENES_ATENCIONES }
     );
     res.json(result);
   } catch (err) {

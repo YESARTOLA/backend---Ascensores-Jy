@@ -31,6 +31,21 @@ const { idTecnicoFiltro } = require('../utils/visibilidadCalendario');
  */
 const WHERE_USUARIO_TECNICO = { usuario: { is: { estado: 1, rol: { is: { codigo: 'tecnico' } } } } };
 
+// Texto opcional ordenado en memoria: al vaciar el campo en la edición queda
+// '' (no NULL) y el orden de la base lo pondría primero en vez de al final.
+const textoOpcional = (campo) => ({ select: { [campo]: true }, valor: t => t[campo] });
+
+// Columnas ordenables de la vista lista (las claves son las que envía el
+// frontend en ?sort=; ver pages/Tecnicos.jsx). Sin ?sort= se mantiene el orden
+// por id que esperan los desplegables.
+const ORDENES_TECNICOS = {
+  nombre: dir => ({ nombre: dir }),
+  telefono: textoOpcional('telefono'),
+  documento: textoOpcional('documento'),
+  especialidades: textoOpcional('especialidades'),
+  estado: dir => ({ estado_operativo: dir })
+};
+
 const listar = async (req, res) => {
   try {
     const { q, estado_operativo, solo_usuarios_tecnico } = req.query;
@@ -55,7 +70,8 @@ const listar = async (req, res) => {
         where, orderBy: { id: 'asc' },
         include: { usuario: { select: { id: true, correo: true } } }
       },
-      req.query
+      req.query,
+      { ordenes: ORDENES_TECNICOS }
     );
     res.json(result);
   } catch (err) {

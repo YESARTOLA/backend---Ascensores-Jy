@@ -43,7 +43,7 @@ const {
 const { normalizarMoneda } = require('../utils/catalogosBancarios');
 const { whereRealizadoConMonto, whereTotalRealizadoEnRango } = require('../utils/montoACobrar');
 const { whereAprobadaEnRango } = require('../utils/estadoCotizacion');
-const { INCLUDE_HISTORIAL_INICIO, fechasServicioContable, whereFechaServicioEnRango } = require('../utils/fechaServicioContable');
+const { INCLUDE_HISTORIAL_INICIO, fechasServicioContable, fechaProgramacionServicio, whereFechaServicioEnRango } = require('../utils/fechaServicioContable');
 const { SELECT_REGISTRO_APROBACION, registroContable, whereRegistroContableEnRango, fechaComprobanteContable, idsServicioConComprobanteEnRango } = require('../utils/fechasContables');
 const { INCLUDE_DOCUMENTOS_ENTREGA } = require('../utils/documentosEntrega');
 const { combinarFechaHoraLima, parseYMDLima, parseYMDFinDiaLima, parseYMDUTC, ymdDeFecha, addDiasYMD } = require('../utils/tiempo');
@@ -67,7 +67,7 @@ const {
   agruparEnTramos,
   ProgramacionInvalidaError
 } = require('../utils/programacionDias');
-const { paginar } = require('../utils/paginacion');
+const { paginar, nulosAlFinal } = require('../utils/paginacion');
 const { registrarActividadTecnico } = require('../utils/actividadTecnico');
 const { validarConsistenciaAsignaciones } = require('../utils/asignacionesValidaciones');
 const { replicarEnModulo } = require('../utils/replicarEnModulo');
@@ -229,6 +229,61 @@ function sanitizarEconomico(servicio, rolCodigo) {
   return clon;
 }
 
+// ---- Orden por columna de los listados (?sort=&dir=; ver utils/paginacion.js) ----
+
+// Columna "Edificio": el edificio/obra del primer ascensor que lo tenga y, sin
+// ninguno, el cliente o el código. Espejo de nombreEdificioDeAscensores
+// (frontend utils/formatters.js), que es lo que pinta la celda.
+const SELECT_EDIFICIO_SERVICIO = {
+  codigo: true,
+  cliente: { select: { nombre: true } },
+  ascensores: {
+    where: { estado: 1 },
+    orderBy: { id: 'asc' },
+    select: { ascensor: { select: { edificio: { select: { nombre: true } } } } }
+  }
+};
+function edificioDeServicio(servicio) {
+  const nombre = (servicio?.ascensores || []).map(a => a.ascensor?.edificio?.nombre).find(Boolean);
+  return nombre || servicio?.cliente?.nombre || servicio?.codigo || null;
+}
+
+// Columnas "Técnicos" y "Resp. documental": las asignaciones activas, con los
+// nombres tal como los une la tabla. Sin técnicos = vacío (va al final).
+const SELECT_ASIGNACIONES_SERVICIO = {
+  asignaciones: {
+    where: { estado: 1 },
+    orderBy: { id: 'asc' },
+    select: { responsable_documentacion: true, tecnico: { select: { nombre: true } } }
+  }
+};
+const tecnicosDeServicio = (servicio) =>
+  (servicio?.asignaciones || []).map(a => a.tecnico?.nombre).filter(Boolean).join(', ') || null;
+const responsableDocumentalDeServicio = (servicio) =>
+  (servicio?.asignaciones || []).find(a => a.responsable_documentacion === 1)?.tecnico?.nombre || null;
+
+// Prioridad por su rango, no por orden alfabético: ascendente = baja → alta.
+const RANGO_PRIORIDAD = { baja: 1, media: 2, alta: 3 };
+
+// Columnas ordenables de `listar` (Proyectos y Asignaciones usan este mismo
+// endpoint; las claves son las de ?sort=). Ninguna es económica: estos listados
+// no muestran precios.
+const ORDENES_SERVICIOS = {
+  codigo: dir => ({ codigo: dir }),
+  titulo: dir => ({ titulo: dir }),
+  tipo_registro: dir => ({ tipo_registro: dir }),
+  cliente: dir => ({ cliente: { nombre: dir } }),
+  edificio: { select: SELECT_EDIFICIO_SERVICIO, valor: edificioDeServicio },
+  tipo_servicio: dir => ({ tipo_servicio: { nombre: dir } }),
+  // "Fecha": el primer día programado (`fecha_programada`, que diasServicio
+  // deriva de la grilla de días) y, a igual día, la hora.
+  fecha: dir => [{ fecha_programada: nulosAlFinal(dir) }, { hora_programada: nulosAlFinal(dir) }],
+  tecnicos: { select: SELECT_ASIGNACIONES_SERVICIO, valor: tecnicosDeServicio },
+  responsable_documentacion: { select: SELECT_ASIGNACIONES_SERVICIO, valor: responsableDocumentalDeServicio },
+  prioridad: { select: { prioridad: true }, valor: s => RANGO_PRIORIDAD[s.prioridad] ?? null },
+  origen: dir => ({ origen: dir }),
+  estado: dir => ({ estado_servicio: dir })
+};
 
 const listar = async (req, res) => {
   try {
@@ -308,7 +363,8 @@ const listar = async (req, res) => {
           dias: { where: { estado: 1 }, orderBy: { fecha: 'asc' }, select: { id: true, orden: true, fecha: true } }
         }
       },
-      req.query
+      req.query,
+      { ordenes: ORDENES_SERVICIOS }
     );
     res.json({ ...result, data: result.data.map(s => sanitizarPrecio(s, req.user.rol_codigo)) });
   } catch (err) {
@@ -1620,6 +1676,171 @@ const cancelar = async (req, res) => {
   }
 };
 
+// Estados de cobro que la columna "Situación" de Contabilidad muestra como
+// «Cancelado» (el resto, «Pendiente»). Mismo criterio que el filtro `situacion`.
+const ESTADOS_COBRO_CANCELADO = ['Pagado', 'Cerrado'];
+
+// Mantenimientos de plan de un lote de realizados: su cobro y su factura son
+// los de la cuota de su mes (utils/facturacionServiciosPlan.js).
+const planesDeRealizados = (filas) => facturacionDeServiciosPlan(
+  prisma,
+  filas.filter(f => f.servicio?.id_mantenimiento_plan).map(f => f.id_servicio)
+);
+
+// Estado de cobro / facturación que pinta la fila: en un mantenimiento de plan,
+// el del mes del plan, con la misma sustitución que hace `realizados` al
+// responder; en el resto, el guardado.
+const SELECT_ESTADOS_REALIZADO = {
+  id_servicio: true, estado_cobro: true, estado_facturacion: true,
+  servicio: { select: { id_mantenimiento_plan: true } }
+};
+const estadoMostradoRealizado = (f, planes, campo) => planes.get(f.id_servicio)?.[campo] ?? f[campo];
+
+// "Total" de Contabilidad: en una visita de plan sin precio propio, el monto
+// mensual del plan; si no, el precio del servicio. Espejo de
+// precioMensualDelPlan (frontend), que pinta la celda, y de
+// whereTotalRealizadoEnRango, que la filtra.
+function totalContableDeServicio(servicio) {
+  if (servicio?.id_mantenimiento_plan && Number(servicio.precio_interno || 0) === 0) {
+    const mensual = servicio.mantenimiento_plan?.monto_mensual;
+    if (mensual != null) return mensual;
+  }
+  return servicio?.precio_interno ?? null;
+}
+
+// Importe de "Facturado" / "Por facturar": en 0 la celda pinta «—» (vacío).
+const importeOVacio = (v) => (Number(v) > 0 ? Number(v) : null);
+
+/**
+ * Columnas ordenables de `realizados`. Sirve a Servicios realizados y a
+ * Contabilidad (mismo endpoint), así que reúne las claves de las dos tablas.
+ * Se arma por petición: las columnas económicas solo entran para quien las ve
+ * —si no, el orden revelaría importes que la fila no trae— y "Facturado" /
+ * "Por facturar" reutilizan las situaciones que el handler ya calculó.
+ *
+ * @param {object} o
+ * @param {boolean} o.verFinanzas  rol con datos económicos (ROLES_PRECIO)
+ * @param {boolean} o.verCobro     ve los estados de cobro y factura (todos
+ *   salvo el técnico, como las columnas de Servicios realizados)
+ * @param {Map} o.situaciones      id del realizado → situacionFacturacion
+ */
+function ordenesRealizados({ verFinanzas, verCobro, situaciones }) {
+  const ordenes = {
+    fecha_realizacion: dir => ({ fecha_realizacion: dir }),
+    // "Fecha servicio" de Contabilidad: la de programación, la de arriba.
+    fecha_servicio: {
+      select: { servicio: { select: { fecha_programada: true } } },
+      valor: f => fechaProgramacionServicio(f.servicio)
+    },
+    fecha_registro: {
+      select: { servicio: { select: { ot_subida_en: true, ...SELECT_REGISTRO_APROBACION } } },
+      valor: f => registroContable(f.servicio).fecha
+    },
+    codigo: dir => ({ servicio: { codigo: dir } }),
+    // Cotización / Operativo.
+    origen: {
+      select: { servicio: { select: { id_cotizacion: true } } },
+      valor: f => (f.servicio?.id_cotizacion ? 'Cotización' : 'Operativo')
+    },
+    // "DNI / RUC" tal como se lee en la celda ("RUC 20…"; el HTML junta los
+    // espacios repetidos); sin número, vacío.
+    documento: {
+      select: { servicio: { select: { cliente: { select: { tipo_documento: true, numero_documento: true } } } } },
+      valor: f => {
+        const c = f.servicio?.cliente;
+        return c?.numero_documento ? `${c.tipo_documento || ''} ${c.numero_documento}`.replace(/\s+/g, ' ').trim() : null;
+      }
+    },
+    cliente: dir => ({ servicio: { cliente: { nombre: dir } } }),
+    edificio: {
+      select: { servicio: { select: SELECT_EDIFICIO_SERVICIO } },
+      valor: f => edificioDeServicio(f.servicio)
+    },
+    tipo_servicio: dir => ({ servicio: { tipo_servicio: { nombre: dir } } }),
+    tecnicos: {
+      select: { servicio: { select: SELECT_ASIGNACIONES_SERVICIO } },
+      valor: f => tecnicosDeServicio(f.servicio)
+    },
+    responsable_documentacion: {
+      select: { servicio: { select: SELECT_ASIGNACIONES_SERVICIO } },
+      valor: f => responsableDocumentalDeServicio(f.servicio)
+    },
+    // Guías y evidencias activas: las que cuenta la celda.
+    guias: {
+      select: { servicio: { select: { _count: { select: { guias: { where: { estado: 1 } } } } } } },
+      valor: f => f.servicio?._count?.guias ?? 0
+    },
+    evidencias: {
+      select: { servicio: { select: { _count: { select: { evidencias: { where: { estado: 1 } } } } } } },
+      valor: f => f.servicio?._count?.evidencias ?? 0
+    },
+    // OT: su número o, si solo se subió el archivo, «OT» (el texto del botón).
+    ot: {
+      select: { servicio: { select: { numero_ot: true, id_archivo_ot: true } } },
+      valor: f => f.servicio?.numero_ot || (f.servicio?.id_archivo_ot ? 'OT' : null)
+    },
+    estado_administrativo: dir => ({ estado_administrativo: dir })
+  };
+
+  if (verCobro) {
+    Object.assign(ordenes, {
+      estado_cobro: {
+        select: SELECT_ESTADOS_REALIZADO,
+        preparar: planesDeRealizados,
+        valor: (f, planes) => estadoMostradoRealizado(f, planes, 'estado_cobro')
+      },
+      estado_facturacion: {
+        select: SELECT_ESTADOS_REALIZADO,
+        preparar: planesDeRealizados,
+        valor: (f, planes) => estadoMostradoRealizado(f, planes, 'estado_facturacion')
+      },
+      situacion: {
+        select: SELECT_ESTADOS_REALIZADO,
+        preparar: planesDeRealizados,
+        valor: (f, planes) => (ESTADOS_COBRO_CANCELADO.includes(estadoMostradoRealizado(f, planes, 'estado_cobro'))
+          ? 'Cancelado' : 'Pendiente')
+      }
+    });
+  }
+
+  if (verFinanzas) {
+    Object.assign(ordenes, {
+      // Servicios realizados: el precio del servicio, tal cual.
+      precio: dir => ({ servicio: { precio_interno: dir } }),
+      // Contabilidad: el monto mensual en las visitas de plan. Sin distinguir
+      // moneda: el filtro de moneda de la página deja una sola.
+      total: {
+        select: {
+          servicio: {
+            select: {
+              id_mantenimiento_plan: true, precio_interno: true,
+              mantenimiento_plan: { select: { monto_mensual: true } }
+            }
+          }
+        },
+        valor: f => totalContableDeServicio(f.servicio)
+      },
+      facturado: { select: {}, preparar: () => situaciones, valor: (f, s) => importeOVacio(s.get(f.id)?.facturado) },
+      por_facturar: { select: {}, preparar: () => situaciones, valor: (f, s) => importeOVacio(s.get(f.id)?.por_facturar) },
+      // La fecha de comprobante solo viaja a estos roles (ver `realizados`).
+      fecha_comprobante: {
+        select: {
+          id_servicio: true,
+          servicio: {
+            select: {
+              id_mantenimiento_plan: true,
+              cobro: { select: { facturas: { select: { estado: true, estado_factura: true, fecha_emision: true } } } }
+            }
+          }
+        },
+        preparar: planesDeRealizados,
+        valor: (f, planes) => fechaComprobanteContable(f.servicio, planes.get(f.id_servicio))
+      }
+    });
+  }
+  return ordenes;
+}
+
 const realizados = async (req, res) => {
   try {
     const {
@@ -1699,10 +1920,10 @@ const realizados = async (req, res) => {
     //   pendiente → cobro no pagado.
     if (situacion === 'cancelado') {
       servicioWhere.sin_cobro = { not: 1 };
-      where.estado_cobro = { in: ['Pagado', 'Cerrado'] };
+      where.estado_cobro = { in: ESTADOS_COBRO_CANCELADO };
     } else if (situacion === 'pendiente') {
       servicioWhere.sin_cobro = { not: 1 };
-      where.estado_cobro = { notIn: ['Pagado', 'Cerrado'] };
+      where.estado_cobro = { notIn: ESTADOS_COBRO_CANCELADO };
     }
     // Contabilidad (con_monto=1) no lista lo que no tiene importe: gratuitos y
     // servicios en S/ 0.00. Ver utils/montoACobrar.js. Entra en el mismo `where`
@@ -1765,7 +1986,8 @@ const realizados = async (req, res) => {
           }
         }
       },
-      req.query
+      req.query,
+      { ordenes: ordenesRealizados({ verFinanzas, verCobro: req.user.rol_codigo !== 'tecnico', situaciones }) }
     );
 
     // Mantenimientos de plan (sin cobro propio): su factura y su cobro son los

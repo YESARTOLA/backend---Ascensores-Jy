@@ -115,6 +115,69 @@ async function conAutor(list) {
   });
 }
 
+// Etiqueta de cada tipo, la que muestra la columna «Tipo». Espejo de
+// CATALOGO_TIPOS_EVENTO (frontend utils/visibilidadCalendario.js): el código
+// no sirve para ordenar ('servicio_finalizado_facturar' se lee «Facturar servicio»).
+const ETIQUETA_TIPO = {
+  servicio: 'Servicio',
+  proyecto: 'Proyecto',
+  mantenimiento: 'Mantenimiento',
+  emergencia: 'Emergencia',
+  correctivo: 'Correctivo',
+  manual: 'Manual',
+  cobro: 'Cobro',
+  observacion: 'Observación',
+  observacion_alerta: 'Alerta de observación',
+  observacion_facturar: 'Observación · facturar',
+  cotizacion_urgente: 'Cotización urgente',
+  servicio_finalizado_revisar: 'Revisar servicio',
+  servicio_finalizado_facturar: 'Facturar servicio',
+  servicio_finalizado_aviso: 'Servicio finalizado',
+  correctivo_gratuito: 'Correctivo gratuito'
+};
+
+const RANGO_PRIORIDAD = { baja: 1, media: 2, alta: 3 };
+const RANGO_ESTADO = { pendiente: 1, atendido: 2, descartado: 3 };
+
+// Texto de «Vinculado a»: espejo de etiquetaDestinoRecordatorio (frontend
+// utils/destinoRecordatorio.js), sobre la fila ya saneada que recibe la tabla.
+function etiquetaVinculo(r) {
+  if (r.servicio?.id) {
+    return `${r.servicio.tipo_registro === 'proyecto' ? 'Proyecto' : 'Servicio'} ${r.servicio.codigo || ''}`.trim();
+  }
+  if (r.emergencia?.servicio?.id) {
+    return `Servicio ${r.emergencia.servicio.codigo || ''}`.trim() + ' · Emergencia';
+  }
+  if (r.cobro?.id) return `Cobro #${r.cobro.id}`;
+  if (r.mantenimiento_plan?.id) return `Plan de mantenimiento #${r.mantenimiento_plan.id}`;
+  if (r.emergencia?.id) return 'Emergencia';
+  return null;
+}
+
+/**
+ * Columnas ordenables del listado (claves = `campo` de las cabeceras en
+ * pages/Recordatorios.jsx). «persona» es «Registrado por» en la agenda propia
+ * (Automático / Yo / nombre, como la celda) y «Para» en los registrados para
+ * otros; en la agenda necesita `registrado_por` hidratado en todas las filas.
+ */
+function ordenesRecordatorios(user, vista) {
+  return {
+    fecha: r => r.fecha_recordatorio,
+    titulo: r => r.titulo,
+    tipo: r => (r.tipo ? ETIQUETA_TIPO[r.tipo] || r.tipo : null),
+    prioridad: r => RANGO_PRIORIDAD[r.prioridad] ?? null,
+    vinculo: etiquetaVinculo,
+    persona: vista === 'enviados'
+      ? r => r.usuario_destino?.nombres
+      : r => {
+          if (r.origen === 'auto') return 'Automático';
+          if (r.registrado_por?.id === user?.id) return 'Yo';
+          return r.registrado_por?.nombres;
+        },
+    estado: r => RANGO_ESTADO[r.estado_recordatorio] ?? null
+  };
+}
+
 const listar = async (req, res) => {
   try {
     const { tipo, estado_recordatorio, prioridad, id_cliente, desde, hasta, q, origen, vista } = req.query;
@@ -163,7 +226,11 @@ const listar = async (req, res) => {
       });
     }
 
-    const resp = paginarArray(list.map(r => sanearRecordatorio(r, req.user)), req.query);
+    let filas = list.map(r => sanearRecordatorio(r, req.user));
+    // Ordenar por «Registrado por» exige el autor de todas las filas; si no,
+    // basta con el de la página.
+    if (req.query.sort === 'persona' && vista !== 'enviados') filas = await conAutor(filas);
+    const resp = paginarArray(filas, req.query, { ordenes: ordenesRecordatorios(req.user, vista) });
     // Solo se hidrata el autor de lo que se devuelve (la página, no las 500 filas).
     res.json({ ...resp, data: await conAutor(resp.data) });
   } catch (err) {

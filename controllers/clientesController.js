@@ -1,7 +1,8 @@
 const prisma = require('../config/prisma');
 const { registrarAuditoria } = require('../utils/auditoria');
 const { puedeVerFinanzasReq, servicioSinPrecios, planMantenimientoSinFinanzas } = require('../utils/visibilidadFinanzas');
-const { paginar } = require('../utils/paginacion');
+const { paginar, nulosAlFinal } = require('../utils/paginacion');
+const { ordenPorUsuario } = require('../utils/ordenColumnas');
 const configuracion = require('../utils/configuracion');
 const { parseYMDLima, inicioDelDiaLima, ymdLima } = require('../utils/tiempo');
 const {
@@ -303,6 +304,58 @@ const listarTiposAscensor = async (_req, res) => {
   }
 };
 
+/**
+ * Estado del contrato de un área como número ordenable (mismo criterio que el
+ * badge del listado: Vencido → Por vencer → Vigente → Pendiente) y, dentro de
+ * cada estado, por fecha de fin. Sin contrato = null (va al final).
+ */
+function rangoEstadoContrato(inicio, fin, hoy, diasAviso) {
+  if (!inicio || !fin) return null;
+  // Columnas @db.Date: llegan a medianoche UTC, así que el día es el de la
+  // fecha ISO (pasarlas por la zona de Lima las movería al día anterior).
+  const i = new Date(inicio).toISOString().slice(0, 10);
+  const f = new Date(fin).toISOString().slice(0, 10);
+  let rango;
+  if (f < hoy) rango = 0;
+  else if (i > hoy) rango = 3;
+  else {
+    const dias = Math.round((Date.parse(f) - Date.parse(hoy)) / 86400000);
+    rango = dias <= diasAviso ? 1 : 2;
+  }
+  return rango * 1e13 + Date.parse(f);
+}
+
+const ordenEstadoContrato = (area) => {
+  const inicio = `contrato_${area}_inicio`;
+  const fin = `contrato_${area}_fin`;
+  return {
+    select: { [inicio]: true, [fin]: true },
+    preparar: async () => ({
+      hoy: ymdLima(),
+      diasAviso: Number(await configuracion.obtener('CLIENTES_DIAS_AVISO_VENCIMIENTO_CONTRATO')) || 30
+    }),
+    valor: (c, ctx) => rangoEstadoContrato(c[inicio], c[fin], ctx.hoy, ctx.diasAviso)
+  };
+};
+
+// Columnas ordenables del listado (las claves son las que envía el frontend en
+// ?sort=; ver pages/Clientes.jsx).
+const ORDENES_CLIENTES = {
+  nombre: dir => ({ nombre: dir }),
+  edificios: dir => ({ edificios: { _count: dir } }),
+  ...Object.fromEntries(['servicio', 'proyecto'].flatMap(area => [
+    [`inicio_${area}`, dir => ({ [`contrato_${area}_inicio`]: nulosAlFinal(dir) })],
+    [`fin_${area}`, dir => ({ [`contrato_${area}_fin`]: nulosAlFinal(dir) })],
+    [`estado_contrato_${area}`, ordenEstadoContrato(area)],
+    // «Contrato»: con PDF / sin PDF.
+    [`archivo_${area}`, {
+      select: { [`id_archivo_contrato_${area}`]: true },
+      valor: c => (c[`id_archivo_contrato_${area}`] ? 1 : 0)
+    }]
+  ])),
+  registrado_por: ordenPorUsuario('user_id_registration')
+};
+
 const listar = async (req, res) => {
   try {
     const where = await construirWhereClientes(req.query, req.user);
@@ -334,7 +387,8 @@ const listar = async (req, res) => {
     const result = await paginar(
       prisma.tbl_clientes,
       { where, orderBy: { id: 'desc' }, include },
-      req.query
+      req.query,
+      { ordenes: ORDENES_CLIENTES }
     );
 
     if (q) {

@@ -6,11 +6,11 @@ const { datosSitioParaServicio } = require('../utils/datosSitioAscensor');
 const { registrarAuditoria } = require('../utils/auditoria');
 const { hmLima, inicioDelDiaLima, parseYMDLima, finDelDiaLima, ymdDeFecha } = require('../utils/tiempo');
 const { sincronizarRecordatorioEmergencia, sincronizarRecordatorioServicio } = require('../utils/recordatoriosAuto');
-const { paginar } = require('../utils/paginacion');
+const { paginar, nulosAlFinal } = require('../utils/paginacion');
 const { derivarEjecucion } = require('../utils/ejecucionFechas');
 const { validarConsistenciaAsignaciones } = require('../utils/asignacionesValidaciones');
 const { esServicioEditable, esEmergenciaCerrada } = require('../utils/estadoServicio');
-const { ESTADO_EMERGENCIA_INICIAL } = require('../utils/estadoAtencion');
+const { ESTADO_EMERGENCIA_INICIAL, ESTADOS_EMERGENCIA } = require('../utils/estadoAtencion');
 const { whereFiltrosAtencion } = require('../utils/filtrosAtencion');
 const { whereServicioAsignadoSiTecnico } = require('../utils/visibilidadCalendario');
 const { subtipoPorDefectoDeModulo, clasificarTipoServicio } = require('../utils/clasificacionServicio');
@@ -83,6 +83,70 @@ const obtener = async (req, res) => {
   }
 };
 
+// ---- Orden por columna del listado ----
+// (Los mismos criterios están en correctivosController.js: la tabla es igual.)
+
+// «Fecha programada»: el primer día de trabajo con su hora, igual que la celda
+// (etiquetaProgramacion del frontend: la grilla `dias` manda; sin ella,
+// fecha_programada). Valor numérico: el día en ms más la hora.
+function inicioProgramado(servicio) {
+  if (!servicio) return null;
+  const dias = (servicio.dias || []).map(d => d.fecha?.getTime()).filter(t => Number.isFinite(t));
+  const dia = dias.length ? Math.min(...dias) : servicio.fecha_programada?.getTime();
+  if (!Number.isFinite(dia)) return null;
+  const [, h = 0, m = 0] = /^(\d{1,2}):(\d{2})/.exec(servicio.hora_programada || '') || [];
+  return dia + (Number(h) * 60 + Number(m)) * 60000;
+}
+
+// Estado por el orden del catálogo (En atención → Atendida → Cancelada), no
+// alfabético. Es el valor guardado que pinta la celda, que el servicio mantiene
+// al día (utils/estadoAtencion.js).
+const ordenPorCatalogo = (campo, catalogo) => ({
+  select: { [campo]: true },
+  valor: r => {
+    if (!r[campo]) return null;
+    const i = catalogo.indexOf(r[campo]);
+    return i >= 0 ? i : catalogo.length;
+  }
+});
+
+// Claves = `campo` de cada <ThOrden> en pages/Emergencias.jsx.
+const ORDENES_EMERGENCIAS = {
+  reportada: dir => ({ fecha_reporte: dir }),
+  edificio: dir => [{ ascensor: { edificio: { nombre: dir } } }, { ascensor: { codigo: dir } }],
+  motivo: dir => ({ motivo: dir }),
+  programada: {
+    select: {
+      servicio: {
+        select: {
+          fecha_programada: true, hora_programada: true,
+          dias: { where: { estado: 1 }, select: { fecha: true } }
+        }
+      }
+    },
+    valor: e => inicioProgramado(e.servicio)
+  },
+  estimada: dir => ({ servicio: { fecha_estimada_entrega: nulosAlFinal(dir) } }),
+  estado: ordenPorCatalogo('estado_emergencia', ESTADOS_EMERGENCIA),
+  servicio: dir => ({ servicio: { codigo: dir } }),
+  // Técnicos asignados, unidos como en la celda.
+  tecnico: {
+    select: {
+      servicio: {
+        select: {
+          asignaciones: {
+            where: { estado: 1 }, orderBy: { id: 'asc' },
+            select: { tecnico: { select: { nombre: true } } }
+          }
+        }
+      }
+    },
+    valor: e => (e.servicio?.asignaciones || []).map(a => a.tecnico?.nombre).filter(Boolean).join(', ')
+  },
+  // Adjuntos activos (el chip): un _count filtrado no se puede ordenar en Prisma.
+  adjuntos: { select: { _count: COUNT_ADJUNTOS }, valor: e => e._count?.archivos ?? 0 }
+};
+
 const listar = async (req, res) => {
   try {
     const { estado_emergencia, nivel_urgencia, q } = req.query;
@@ -122,7 +186,8 @@ const listar = async (req, res) => {
           }
         }
       },
-      req.query
+      req.query,
+      { ordenes: ORDENES_EMERGENCIAS }
     );
     const verFinanzas = puedeVerFinanzasReq(req);
     const data = result.data.map(em => ({

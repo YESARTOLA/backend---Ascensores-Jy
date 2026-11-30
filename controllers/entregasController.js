@@ -1,7 +1,7 @@
 const prisma = require('../config/prisma');
 const { registrarAuditoria } = require('../utils/auditoria');
 const { puedeVerFinanzasReq, servicioSinPrecios } = require('../utils/visibilidadFinanzas');
-const { paginar } = require('../utils/paginacion');
+const { paginar, nulosAlFinal } = require('../utils/paginacion');
 const { estaServicioFinalizado } = require('../utils/estadoServicio');
 const { puedeEditarServicioCerrado } = require('../utils/registrosTecnico');
 
@@ -29,6 +29,38 @@ const conDocumentos = (id) => prisma.tbl_entregas.findUnique({
   include: { archivo: true, documentos: INCLUDE_DOCUMENTOS_ENTREGA }
 });
 
+// ---- Orden por columna del listado ----
+
+// Estados en el orden del flujo (espejo de ESTADOS en pages/Entregas.jsx), no
+// alfabético; uno desconocido va tras los conocidos.
+const ESTADOS_ENTREGA = ['Pendiente', 'Entregada', 'Observada', 'Aprobada'];
+
+// Claves = `campo` de cada <ThOrden> en pages/Entregas.jsx.
+const ORDENES_ENTREGAS = {
+  fecha: dir => ({ fecha_entrega: dir }),
+  servicio: dir => ({ servicio: { codigo: dir } }),
+  cliente: dir => ({ servicio: { cliente: { nombre: dir } } }),
+  tipo: dir => ({ tipo_entrega: dir }),
+  // Al corregir puede quedar en '' (la celda muestra «—»): en memoria, para que
+  // esos vacíos vayan al final como los null.
+  descripcion: { select: { descripcion: true }, valor: e => e.descripcion },
+  estado: {
+    select: { estado_entrega: true },
+    valor: e => {
+      if (!e.estado_entrega) return null;
+      const i = ESTADOS_ENTREGA.indexOf(e.estado_entrega);
+      return i >= 0 ? i : ESTADOS_ENTREGA.length;
+    }
+  },
+  // Cantidad de archivos distintos, como ArchivosEntrega (el único de las
+  // entregas antiguas + sus documentos). Sin ninguno la celda muestra «—»: vacío.
+  documentos: {
+    select: { id_archivo: true, documentos: { where: { estado: 1 }, select: { id_archivo: true } } },
+    valor: e => new Set([e.id_archivo, ...(e.documentos || []).map(d => d.id_archivo)].filter(Boolean)).size || null
+  },
+  registro: dir => ({ date_time_registration: nulosAlFinal(dir) })
+};
+
 const listar = async (req, res) => {
   try {
     const { id_servicio, tipo_entrega, estado_entrega } = req.query;
@@ -47,7 +79,8 @@ const listar = async (req, res) => {
         where, orderBy: { id: 'desc' },
         include: { servicio: { include: { cliente: true } }, archivo: true, documentos: INCLUDE_DOCUMENTOS_ENTREGA }
       },
-      req.query
+      req.query,
+      { ordenes: ORDENES_ENTREGAS }
     );
     // El servicio embebido trae su precio interno: se anula para los roles sin
     // visibilidad financiera (la entrega es un acto documental, no económico).

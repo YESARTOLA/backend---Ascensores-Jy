@@ -33,10 +33,10 @@ const {
   descartarAlertaCorrectivoGratuito
 } = require('../utils/recordatoriosAuto');
 const { resolverGratuidad } = require('../utils/gratuidadServicio');
-const { paginar } = require('../utils/paginacion');
+const { paginar, nulosAlFinal } = require('../utils/paginacion');
 const { validarConsistenciaAsignaciones } = require('../utils/asignacionesValidaciones');
 const { esServicioEditable, esCorrectivoCerrado } = require('../utils/estadoServicio');
-const { ESTADO_CORRECTIVO_INICIAL } = require('../utils/estadoAtencion');
+const { ESTADO_CORRECTIVO_INICIAL, ESTADOS_CORRECTIVO } = require('../utils/estadoAtencion');
 const { whereFiltrosAtencion } = require('../utils/filtrosAtencion');
 const adjuntos = require('../utils/adjuntosCorrectivo');
 const { INCLUDE_ADJUNTOS, COUNT_ADJUNTOS, vincularAdjuntosEnTx, bajaAdjuntosEnTx } = adjuntos;
@@ -105,6 +105,70 @@ const obtener = async (req, res) => {
   }
 };
 
+// ---- Orden por columna del listado ----
+// (Los mismos criterios que emergenciasController.js: la tabla es igual.)
+
+// «Fecha programada»: el primer día de trabajo con su hora, igual que la celda
+// (etiquetaProgramacion del frontend: la grilla `dias` manda; sin ella,
+// fecha_programada). Valor numérico: el día en ms más la hora.
+function inicioProgramado(servicio) {
+  if (!servicio) return null;
+  const dias = (servicio.dias || []).map(d => d.fecha?.getTime()).filter(t => Number.isFinite(t));
+  const dia = dias.length ? Math.min(...dias) : servicio.fecha_programada?.getTime();
+  if (!Number.isFinite(dia)) return null;
+  const [, h = 0, m = 0] = /^(\d{1,2}):(\d{2})/.exec(servicio.hora_programada || '') || [];
+  return dia + (Number(h) * 60 + Number(m)) * 60000;
+}
+
+// Estado por el orden del catálogo (En atención → Atendido → Cancelado), no
+// alfabético. Es el valor guardado que pinta la celda, que el servicio mantiene
+// al día (utils/estadoAtencion.js).
+const ordenPorCatalogo = (campo, catalogo) => ({
+  select: { [campo]: true },
+  valor: r => {
+    if (!r[campo]) return null;
+    const i = catalogo.indexOf(r[campo]);
+    return i >= 0 ? i : catalogo.length;
+  }
+});
+
+// Claves = `campo` de cada <ThOrden> en pages/Correctivos.jsx.
+const ORDENES_CORRECTIVOS = {
+  reportado: dir => ({ fecha_reporte: dir }),
+  edificio: dir => [{ ascensor: { edificio: { nombre: dir } } }, { ascensor: { codigo: dir } }],
+  motivo: dir => ({ falla: dir }),
+  programada: {
+    select: {
+      servicio: {
+        select: {
+          fecha_programada: true, hora_programada: true,
+          dias: { where: { estado: 1 }, select: { fecha: true } }
+        }
+      }
+    },
+    valor: c => inicioProgramado(c.servicio)
+  },
+  estimada: dir => ({ servicio: { fecha_estimada_entrega: nulosAlFinal(dir) } }),
+  estado: ordenPorCatalogo('estado_correctivo', ESTADOS_CORRECTIVO),
+  servicio: dir => ({ servicio: { codigo: dir } }),
+  // Técnicos asignados, unidos como en la celda.
+  tecnico: {
+    select: {
+      servicio: {
+        select: {
+          asignaciones: {
+            where: { estado: 1 }, orderBy: { id: 'asc' },
+            select: { tecnico: { select: { nombre: true } } }
+          }
+        }
+      }
+    },
+    valor: c => (c.servicio?.asignaciones || []).map(a => a.tecnico?.nombre).filter(Boolean).join(', ')
+  },
+  // Adjuntos activos (el chip): un _count filtrado no se puede ordenar en Prisma.
+  adjuntos: { select: { _count: COUNT_ADJUNTOS }, valor: c => c._count?.archivos ?? 0 }
+};
+
 const listar = async (req, res) => {
   try {
     const { estado_correctivo, nivel_urgencia, id_cliente, q } = req.query;
@@ -145,7 +209,8 @@ const listar = async (req, res) => {
           }
         }
       },
-      req.query
+      req.query,
+      { ordenes: ORDENES_CORRECTIVOS }
     );
     // Fechas de ejecución (inicio/fin de trabajo derivados del historial de
     // estados del servicio) para las columnas del listado.

@@ -1,7 +1,7 @@
 const prisma = require('../config/prisma');
 const bcrypt = require('bcrypt');
 const { registrarAuditoria } = require('../utils/auditoria');
-const { paginar } = require('../utils/paginacion');
+const { paginar, nulosAlFinal } = require('../utils/paginacion');
 const { ROLES_CON_ALCANCE, ROLES_CON_ALCANCE_EDIFICIOS } = require('../utils/alcanceUsuario');
 
 /**
@@ -45,6 +45,20 @@ async function resolverAccesoAmbito(idRol, body, previo = null) {
   return { acceso_servicios, acceso_proyectos, acceso_edificios, acceso_obras };
 }
 
+// Columnas ordenables del listado (las claves son las que envía el frontend en
+// ?sort=; ver pages/Usuarios.jsx). Sin ?sort= se mantiene el orden por id.
+const ORDENES_USUARIOS = {
+  nombre: dir => ({ nombres: dir }),
+  correo: dir => ({ correo: dir }),
+  rol: dir => ({ rol: { nombre: dir } }),
+  // En memoria: el técnico vinculado es opcional y los usuarios sin él ('—')
+  // deben quedar al final en ambos sentidos.
+  tecnico: { select: { tecnico: { select: { nombre: true } } }, valor: u => u.tecnico?.nombre },
+  ultimo_login: dir => ({ ultimo_login: nulosAlFinal(dir) }),
+  // Por la etiqueta: «Activo» (1) va antes que «Inactivo» (0).
+  estado: dir => ({ estado: dir === 'asc' ? 'desc' : 'asc' })
+};
+
 const listar = async (req, res) => {
   try {
     const { q } = req.query;
@@ -59,7 +73,8 @@ const listar = async (req, res) => {
     const result = await paginar(
       prisma.tbl_usuarios,
       { where, orderBy: { id: 'asc' }, include: { rol: true, tecnico: true } },
-      req.query
+      req.query,
+      { ordenes: ORDENES_USUARIOS }
     );
     result.data = result.data.map(u => ({ ...u, contrasena: undefined }));
     res.json(result);

@@ -30,6 +30,7 @@ const { porServicioOPlanAscensorEdificioWhere, conAlcance } = require('../utils/
 const { conFechasDeServicios, idsFacturasConFechasEnRango } = require('../utils/fechasContables');
 const { whereAprobadaEnRango } = require('../utils/estadoCotizacion');
 const {
+  TIPO_DOCUMENTO_COMPROBANTE,
   MAX_DOCUMENTOS_FACTURA,
   SELECT_ARCHIVO,
   INCLUDE_DOCUMENTOS,
@@ -186,6 +187,101 @@ async function idsFacturasPorNumeroOperacion(texto) {
   return filas.map(f => Number(f.id));
 }
 
+// Ascensores (activos) del servicio o del plan facturado, con su edificio: de
+// ahí sale la columna «Edificio» del listado y su orden.
+const ASCENSORES_EDIFICIO = {
+  where: { estado: 1 },
+  select: { ascensor: { select: { edificio: { select: { id: true, nombre: true } } } } }
+};
+
+// Edificio de la factura: el de los ascensores del servicio o, en una factura
+// de plan (sin servicio), los del plan. Espejo de nombreEdificio() de Facturas.jsx.
+const edificioDeFactura = (f) => {
+  const ascs = f.servicio?.ascensores?.length ? f.servicio.ascensores : (f.mantenimiento_plan?.ascensores || []);
+  return ascs.map(a => a.ascensor?.edificio?.nombre).find(Boolean) || null;
+};
+
+// Categoría del servicio facturado. Espejo de etiquetaTipoServicio() de Facturas.jsx.
+const tipoServicioDeFactura = (f) => {
+  if (!f.servicio) return f.mantenimiento_plan ? 'Preventivo' : null;
+  if (f.servicio.tipo_registro === 'proyecto') return 'Proyecto';
+  const modulo = f.servicio.tipo_servicio?.modulo_asociado;
+  if (modulo === 'correctivo') return 'Correctivo';
+  if (modulo === 'mantenimiento') return 'Preventivo';
+  return f.servicio.tipo_servicio?.nombre || null;
+};
+
+// «Fecha servicio» / «Fecha registro»: no son columnas de la factura sino de
+// los servicios que cubre, así que se calculan con la misma función que las
+// pinta (utils/fechasContables.js) y se ordena por la primera del rango.
+const ordenPorFechaDeServicios = (campo) => ({
+  select: { id_servicio: true, id_mantenimiento_plan: true, id_cuota: true },
+  preparar: async (filas) => new Map(
+    (await conFechasDeServicios(prisma, filas)).map(f => [f.id, f[campo]])
+  ),
+  valor: (f, fechas) => fechas.get(f.id)
+});
+
+/**
+ * Columnas ordenables del listado de Facturas (ver utils/paginacion.js). Cada
+ * una ordena por lo que muestra su celda.
+ */
+const ORDENES_FACTURAS = {
+  // «#»: correlativo interno, el orden de registro.
+  correlativo: dir => ({ id: dir }),
+  fecha_servicio: ordenPorFechaDeServicios('fecha_servicio'),
+  fecha_registro: ordenPorFechaDeServicios('fecha_registro'),
+  fecha_emision: dir => ({ fecha_emision: dir }),
+  // En memoria por el orden natural: no todas las series van con ceros a la
+  // izquierda, y en la base «E001-2063» quedaría antes que «E001-51».
+  numero_factura: { select: { numero_factura: true }, valor: f => f.numero_factura },
+  cliente: dir => ({ cliente: { nombre: dir } }),
+  edificio: {
+    select: {
+      servicio: { select: { ascensores: ASCENSORES_EDIFICIO } },
+      mantenimiento_plan: { select: { ascensores: ASCENSORES_EDIFICIO } }
+    },
+    valor: edificioDeFactura
+  },
+  // Una factura de plan no tiene servicio: la celda muestra «Plan de mant. #id».
+  servicio: {
+    select: { servicio: { select: { codigo: true } }, mantenimiento_plan: { select: { id: true } } },
+    valor: f => (f.servicio ? f.servicio.codigo : `Plan de mant.${f.mantenimiento_plan ? ` #${f.mantenimiento_plan.id}` : ''}`)
+  },
+  tipo_servicio: {
+    select: {
+      servicio: { select: { tipo_registro: true, tipo_servicio: { select: { modulo_asociado: true, nombre: true } } } },
+      mantenimiento_plan: { select: { id: true } }
+    },
+    valor: tipoServicioDeFactura
+  },
+  monto: dir => ({ monto: dir }),
+  // «Cuota N° 2» / «General», como la etiqueta (orden natural del número).
+  cobertura: {
+    select: { id_cuota: true, cuota: { select: { numero_cuota: true } } },
+    valor: f => (f.id_cuota ? `Cuota N° ${f.cuota?.numero_cuota ?? '?'}` : 'General')
+  },
+  // Lista de N° de operación: por el primero, el de arriba en la celda.
+  numeros_operacion: {
+    select: { numeros_operacion: true },
+    valor: f => (f.numeros_operacion || []).find(Boolean) || null
+  },
+  estado_factura: dir => ({ estado_factura: dir }),
+  // «Documentos»: cuántos archivos muestra la celda (los del comprobante, sin
+  // repetir, más los adicionales). Sin ninguno («Sin archivos») va al final.
+  documentos: {
+    select: { id_archivo: true, documentos: { where: { estado: 1 }, select: { id_archivo: true, tipo_documento: true } } },
+    valor: f => {
+      const docs = f.documentos || [];
+      const comprobante = new Set([
+        f.id_archivo,
+        ...docs.filter(d => d.tipo_documento === TIPO_DOCUMENTO_COMPROBANTE).map(d => d.id_archivo)
+      ].filter(Boolean));
+      return (comprobante.size + docs.filter(d => d.tipo_documento !== TIPO_DOCUMENTO_COMPROBANTE).length) || null;
+    }
+  }
+};
+
 const listar = async (req, res) => {
   try {
     const {
@@ -262,24 +358,10 @@ const listar = async (req, res) => {
       ] });
     }
 
-    // Orden configurable por columna (whitelist para evitar inyección). El
-    // correlativo refleja el orden de creación (id), por eso "correlativo" mapea
-    // a id. Por defecto: serie y N° de factura ascendente, que es el orden del
-    // registro contable y el que muestra la pantalla al abrirse. El correlativo
-    // (zero-padded dentro de cada serie) ordena bien como texto.
-    const { sort, dir } = req.query;
-    const direccion = dir === 'desc' ? 'desc' : 'asc';
-    const ORDEN = {
-      correlativo: { id: direccion },
-      numero_factura: { numero_factura: direccion },
-      cliente: { cliente: { nombre: direccion } },
-      servicio: { servicio: { codigo: direccion } },
-      fecha_emision: { fecha_emision: direccion },
-      monto: { monto: direccion },
-      cobertura: { id_cuota: direccion },
-      estado_factura: { estado_factura: direccion }
-    };
-    const orderBy = ORDEN[sort] || { numero_factura: 'asc' };
+    // Orden por defecto: serie y N° de factura ascendente (orden natural), el
+    // del registro contable. Las columnas pulsadas: ORDENES_FACTURAS.
+    const orderBy = { numero_factura: 'asc' };
+    const queryOrden = req.query.sort ? req.query : { ...req.query, sort: 'numero_factura', dir: 'asc' };
     // Alcance por tipo de edificio (Administrador): factura de servicio o de plan.
     conAlcance(where, porServicioOPlanAscensorEdificioWhere(req.user));
 
@@ -331,10 +413,7 @@ const listar = async (req, res) => {
               tipo_servicio: true,
               // Edificio / obra donde se prestó el servicio: la tabla lo muestra
               // y el buscador filtra por su nombre.
-              ascensores: {
-                where: { estado: 1 },
-                select: { ascensor: { select: { edificio: { select: { id: true, nombre: true } } } } }
-              }
+              ascensores: ASCENSORES_EDIFICIO
             }
           },
           // Las facturas de cuota de un plan no cuelgan de un servicio: el
@@ -342,10 +421,7 @@ const listar = async (req, res) => {
           mantenimiento_plan: {
             include: {
               tipo_servicio: true,
-              ascensores: {
-                where: { estado: 1 },
-                select: { ascensor: { select: { edificio: { select: { id: true, nombre: true } } } } }
-              }
+              ascensores: ASCENSORES_EDIFICIO
             }
           },
           archivo: true,
@@ -354,7 +430,8 @@ const listar = async (req, res) => {
           cuota: true
         }
       },
-      req.query
+      queryOrden,
+      { ordenes: ORDENES_FACTURAS }
     );
     // Fechas de servicio y de registro (OT) de lo que cubre cada factura.
     if (Array.isArray(result?.data)) result.data = await conFechasDeServicios(prisma, result.data);

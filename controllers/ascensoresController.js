@@ -3,7 +3,7 @@ const { registrarAuditoria } = require('../utils/auditoria');
 const { puedeVerFinanzasReq, ascensorSinFinanzas, servicioSinPrecios } = require('../utils/visibilidadFinanzas');
 const { paginar } = require('../utils/paginacion');
 const { parseYMDLima, ymdLima } = require('../utils/tiempo');
-const { resolverClasificacion } = require('../utils/clasificacionesCliente');
+const { resolverClasificacion, mapaEtiquetasClasificacion } = require('../utils/clasificacionesCliente');
 const { bajaAscensorCascadaEnTx } = require('../utils/bajaAscensorCascada');
 const {
   whereAscensorVisible,
@@ -137,32 +137,41 @@ function construirWhereAscensores(query, user) {
   return where;
 }
 
-// Ordenamiento por columna (cabeceras clickables del listado): campo permitido
-// + dirección; si no viene, orden por defecto (más recientes primero).
-function ordenAscensores({ sort, dir }) {
-  const direccion = dir === 'asc' ? 'asc' : 'desc';
-  const ORDEN = {
-    codigo: { codigo: direccion },
-    edificio: { edificio: { nombre: direccion } },
-    tipo: { tipo: direccion },
-    ubicacion: { ubicacion: direccion },
-    // Ubicación geográfica y naturaleza (Edificio/Obra): viven en el edificio.
-    distrito: { edificio: { distrito: direccion } },
-    tipo_edificio: { edificio: { tipo: direccion } },
-    clasificacion: { clasificacion: direccion },
-    estado: { estado_operativo: direccion },
-    proximo_mantenimiento: { proximo_mantenimiento: direccion }
-  };
-  return ORDEN[sort] || { id: 'desc' };
-}
+// Columnas ordenables del listado (las claves son las que envía el frontend en
+// ?sort=; ver pages/Ascensores.jsx). Sin ?sort=, los más recientes primero. La
+// exportación usa el mismo mapa para salir en el orden de la pantalla.
+const ORDENES_ASCENSORES = {
+  // En memoria: orden natural (ALM-2 antes que ALM-10) y los códigos vacíos al
+  // final, cosa que el orden de la base no hace con ''.
+  codigo: { select: { codigo: true }, valor: a => a.codigo },
+  edificio: dir => ({ edificio: { nombre: dir } }),
+  // El código del tipo de edificio es su etiqueta (utils/catalogosEdificios.js).
+  tipo_edificio: dir => ({ edificio: { tipo: dir } }),
+  // «Tipo / Marca»: por el tipo, que va arriba (hay tipos guardados como '').
+  tipo: { select: { tipo: true }, valor: a => a.tipo },
+  distrito: dir => ({ edificio: { distrito: dir } }),
+  // Por la etiqueta del catálogo, que es lo que muestra el badge; un código que
+  // ya no está en el catálogo se ve como '—'.
+  clasificacion: {
+    select: { clasificacion: true },
+    preparar: () => mapaEtiquetasClasificacion(prisma),
+    valor: (a, etiquetas) => etiquetas[a.clasificacion] ?? null
+  },
+  // Lo que pinta el badge: «Eliminado» (solo Super Admin) o el estado operativo.
+  estado: {
+    select: { estado_operativo: true, fecha_eliminacion: true },
+    valor: a => (a.fecha_eliminacion ? 'Eliminado' : a.estado_operativo)
+  }
+};
 
 const listar = async (req, res) => {
   try {
     const where = construirWhereAscensores(req.query, req.user);
     const result = await paginar(
       prisma.tbl_ascensores,
-      { where, orderBy: ordenAscensores(req.query), include: { ...INCLUDE_EDIFICIO, precios: INCLUDE_PRECIOS } },
-      req.query
+      { where, orderBy: { id: 'desc' }, include: { ...INCLUDE_EDIFICIO, precios: INCLUDE_PRECIOS } },
+      req.query,
+      { ordenes: ORDENES_ASCENSORES }
     );
     // El catálogo de precios por subtipo es dato financiero: no viaja a los
     // roles sin visibilidad económica (Coordinador, Técnico…).
@@ -187,19 +196,26 @@ const exportar = async (req, res) => {
       return res.status(400).json({ error: 'Formato debe ser "excel" o "pdf"' });
     }
     const where = construirWhereAscensores(req.query, req.user);
-    const ascensores = await prisma.tbl_ascensores.findMany({
-      where,
-      orderBy: ordenAscensores(req.query),
-      include: {
-        ...INCLUDE_EDIFICIO,
-        // Con el nombre del subtipo: el reporte imprime el precio legible, no ids.
-        // Solo para roles con visibilidad económica: al resto el archivo sale sin
-        // la columna de precios (el export los omite si no vienen).
-        ...(puedeVerFinanzasReq(req)
-          ? { precios: { ...INCLUDE_PRECIOS, include: { tipo_servicio: { select: { nombre: true } } } } }
-          : {})
-      }
-    });
+    // Sin ?page= paginar devuelve todas las filas, ya en el orden de la pantalla.
+    const { page: _page, pageSize: _pageSize, ...queryOrden } = req.query;
+    const { data: ascensores } = await paginar(
+      prisma.tbl_ascensores,
+      {
+        where,
+        orderBy: { id: 'desc' },
+        include: {
+          ...INCLUDE_EDIFICIO,
+          // Con el nombre del subtipo: el reporte imprime el precio legible, no ids.
+          // Solo para roles con visibilidad económica: al resto el archivo sale sin
+          // la columna de precios (el export los omite si no vienen).
+          ...(puedeVerFinanzasReq(req)
+            ? { precios: { ...INCLUDE_PRECIOS, include: { tipo_servicio: { select: { nombre: true } } } } }
+            : {})
+        }
+      },
+      queryOrden,
+      { ordenes: ORDENES_ASCENSORES }
+    );
 
     const { generarExcelAscensores, generarPdfAscensores } = require('../utils/ascensoresExport');
     const stamp = ymdLima();

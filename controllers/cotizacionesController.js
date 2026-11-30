@@ -1,6 +1,6 @@
 const prisma = require('../config/prisma');
 const { registrarAuditoria } = require('../utils/auditoria');
-const { paginar } = require('../utils/paginacion');
+const { paginar, nulosAlFinal } = require('../utils/paginacion');
 const { parseYMDLima, parseYMDFinDiaLima, inicioDelDiaLima, ymdLima } = require('../utils/tiempo');
 const { generarCodigoCotizacion, whereNumeroCotizacion } = require('../utils/codigoCotizacion');
 const { generarCodigoServicio } = require('../utils/codigoServicio');
@@ -314,6 +314,82 @@ const INCLUDE_LISTA = {
   }
 };
 
+// --- Orden por columna del listado (claves = ?sort= de pages/Cotizaciones.jsx) ---
+
+// Espejo de nombreEdificioDeAscensores (frontend utils/formatters.js), que es lo
+// que pinta la columna «Cliente»: el edificio del primer ascensor que lo tenga;
+// si no hay, el cliente y, en último caso, el código.
+function nombreEdificioDeAscensores(c) {
+  const nombre = (c.ascensores || []).map(a => a.ascensor?.edificio?.nombre || '').find(Boolean);
+  return nombre || c.cliente?.nombre || c.codigo || '';
+}
+
+// Estados por su posición en el ciclo (el orden del filtro), no alfabético. Un
+// valor fuera del catálogo va tras los conocidos; vacío, al final.
+const posicionEnLista = (lista, valor) => {
+  if (!valor) return null;
+  const i = lista.indexOf(valor);
+  return i >= 0 ? i : lista.length;
+};
+
+// La versión que muestra la fila: la última activa (como INCLUDE_LISTA).
+const SELECT_VERSION_LISTA = { versiones: INCLUDE_LISTA.versiones };
+const versionDeFila = c => c.versiones?.[0];
+
+const ORDENES_COTIZACIONES = {
+  codigo: dir => ({ codigo: dir }),
+  fecha_registro: dir => ({ date_time_registration: nulosAlFinal(dir) }),
+  cliente: {
+    select: {
+      codigo: true,
+      cliente: { select: { nombre: true } },
+      ascensores: {
+        where: { estado: 1 },
+        orderBy: { orden: 'asc' },
+        select: { ascensor: { select: { edificio: { select: { nombre: true } } } } }
+      }
+    },
+    valor: nombreEdificioDeAscensores
+  },
+  // Códigos de los ascensores existentes en el orden de la celda; las
+  // cotizaciones con solo ascensores «nuevos» (aún sin código) van con los vacíos.
+  ascensores: {
+    select: {
+      ascensores: { where: { estado: 1 }, orderBy: { orden: 'asc' }, select: { ascensor: { select: { codigo: true } } } }
+    },
+    valor: c => c.ascensores.map(a => a.ascensor?.codigo).filter(Boolean).join(', ') || null
+  },
+  // Celda en dos niveles (TipoServicioCelda): el tipo padre arriba y el
+  // subtipo debajo; ambos obligatorios en la cotización.
+  tipo: dir => [{ tipo_servicio: { nombre: dir } }, { subtipo_servicio: { nombre: dir } }],
+  version: {
+    select: { ...SELECT_VERSION_LISTA, version_activa: true },
+    valor: c => versionDeFila(c)?.numero_version || c.version_activa
+  },
+  monto: { select: SELECT_VERSION_LISTA, valor: c => versionDeFila(c)?.monto_total },
+  estado_version: {
+    select: SELECT_VERSION_LISTA,
+    valor: c => posicionEnLista(ESTADOS_VERSION_LISTA, versionDeFila(c)?.estado_version)
+  },
+  estado_global: {
+    select: { estado_global: true },
+    valor: c => posicionEnLista(ESTADOS_GLOBALES, c.estado_global)
+  },
+  // Primer servicio generado (el de arriba en la celda).
+  servicio: {
+    select: { servicios: { where: { estado: 1 }, orderBy: { id: 'asc' }, take: 1, select: { codigo: true } } },
+    valor: c => c.servicios[0]?.codigo
+  }
+};
+
+// El monto solo se ofrece a quien puede verlo: ordenar por una columna oculta
+// también revelaría los importes.
+function ordenesCotizaciones(req) {
+  if (puedeVerFinanzasReq(req)) return ORDENES_COTIZACIONES;
+  const { monto: _monto, ...sinFinanzas } = ORDENES_COTIZACIONES;
+  return sinFinanzas;
+}
+
 const listar = async (req, res) => {
   try {
     if (!puedeVer(req)) return res.status(403).json({ error: 'No autorizado' });
@@ -324,7 +400,8 @@ const listar = async (req, res) => {
         orderBy: { id: 'desc' },
         include: INCLUDE_LISTA
       },
-      req.query
+      req.query,
+      { ordenes: ordenesCotizaciones(req) }
     );
 
     res.json(result);

@@ -18,7 +18,7 @@ async function sincronizarContabilidadDelPlan(idPlan, userId) {
     console.error(`[plan #${idPlan}] sincronizar mantenimientos:`, err);
   }
 }
-const { paginar, paginarArray } = require('../utils/paginacion');
+const { paginar, paginarArray, nulosAlFinal } = require('../utils/paginacion');
 const { FRECUENCIAS, obtenerFrecuencia, calcularFechasProgramacion, visitasEnMeses } = require('../utils/frecuenciaMantenimiento');
 const {
   generarProgramacion, mesesDelPlan, mesesConMantenimiento, tituloBasePlan, eventoDeVisita, frecuenciaDeAscensor,
@@ -70,6 +70,73 @@ const listarFrecuencias = (_req, res) => {
     }))
   });
 };
+
+// Mantenimientos ya ejecutados de un plan (sus servicios con registro de
+// realización vigente): columna «Ejecutados» del listado y su orden.
+const _ejecutadosDelPlan = (servicios) =>
+  (servicios || []).filter(s => s.servicio_realizado && s.servicio_realizado.estado === 1).length;
+
+// Texto de la columna «Frecuencia» (espejo de `labelFrecuencia` en
+// pages/Mantenimientos.jsx): las frecuencias distintas de sus ascensores o, en
+// planes antiguos, la del plan. El eventual no tiene frecuencia ('—').
+function _etiquetaFrecuenciaPlan(plan) {
+  if (plan.tipo_plan === 'eventual') return null;
+  const etiqueta = (cod) => obtenerFrecuencia(cod)?.etiqueta || cod;
+  const propias = [...new Set((plan.ascensores || []).map(pa => pa.frecuencia).filter(Boolean))];
+  if (propias.length > 0) return propias.map(etiqueta).join(', ');
+  return plan.frecuencia ? etiqueta(plan.frecuencia) : null;
+}
+
+/**
+ * Columnas ordenables del listado de planes (claves = `campo` de las cabeceras
+ * en pages/Mantenimientos.jsx). Se arma por petición: «Monto mensual» solo se
+ * ordena para quien puede verlo, para no revelar los importes por el orden.
+ */
+function ordenesPlanes(req) {
+  return {
+    // «Edificio-Obra»: el edificio del primer ascensor con dato o, si no, el
+    // cliente (resumenAscensoresPlan del frontend).
+    edificio: {
+      select: {
+        cliente: { select: { nombre: true } },
+        ascensores: { where: { estado: 1 }, select: { ascensor: { select: { edificio: { select: { nombre: true } } } } } }
+      },
+      valor: p => p.ascensores.map(a => a.ascensor?.edificio?.nombre).find(Boolean) || p.cliente?.nombre || null
+    },
+    tipo: dir => ({ tipo_servicio: { nombre: dir } }),
+    frecuencia: {
+      select: { tipo_plan: true, frecuencia: true, ascensores: { where: { estado: 1 }, select: { frecuencia: true } } },
+      valor: _etiquetaFrecuenciaPlan
+    },
+    // El eventual muestra «—» aunque tenga duración guardada.
+    meses: {
+      select: { tipo_plan: true, duracion_meses: true },
+      valor: p => (p.tipo_plan === 'eventual' ? null : p.duracion_meses)
+    },
+    ...(puedeVerPrecio(req) ? { monto_mensual: dir => ({ monto_mensual: dir }) } : {}),
+    inicio: dir => [{ fecha_inicio: dir }, { hora_programada: nulosAlFinal(dir) }],
+    // «Gratis» solo se muestra en planes preventivos con cupo.
+    gratis: {
+      select: { cantidad_mantenimientos_gratuitos: true, tipo_servicio: { select: { modulo_asociado: true } } },
+      valor: p => (esModuloMantenimiento(p.tipo_servicio) && Number(p.cantidad_mantenimientos_gratuitos || 0) > 0
+        ? p.cantidad_mantenimientos_gratuitos
+        : null)
+    },
+    // «Ejecutados» (n/total): por los ejecutados; sin total la celda es «—».
+    ejecutados: {
+      select: {
+        tipo_plan: true,
+        cantidad_mantenimientos: true,
+        servicios_generados: { where: { estado: 1 }, select: { servicio_realizado: { select: { estado: true } } } }
+      },
+      valor: p => {
+        const total = p.tipo_plan === 'eventual' ? 1 : p.cantidad_mantenimientos;
+        return total == null ? null : _ejecutadosDelPlan(p.servicios_generados);
+      }
+    },
+    estado: dir => ({ estado_plan: dir })
+  };
+}
 
 const listar = async (req, res) => {
   try {
@@ -124,11 +191,12 @@ const listar = async (req, res) => {
           }
         }
       },
-      req.query
+      req.query,
+      { ordenes: ordenesPlanes(req) }
     );
     const data = result.data.map(plan => {
       const servicios = plan.servicios_generados || [];
-      const ejecutadosTodos = servicios.filter(s => s.servicio_realizado && s.servicio_realizado.estado === 1).length;
+      const ejecutadosTodos = _ejecutadosDelPlan(servicios);
       const ejecutadosGratuitos = servicios.filter(s =>
         s.es_mantenimiento_gratuito === 1 && s.servicio_realizado && s.servicio_realizado.estado === 1
       ).length;
@@ -1810,6 +1878,26 @@ async function _obtenerPlanesParaReporte({ ids_cliente, ids_ascensor }) {
  * con todas las ocurrencias, que es lo que consumen el detalle de un plan y
  * los reportes.
  */
+// Estado de ejecución en el orden del flujo (el mismo del filtro de la pestaña).
+const RANGO_ESTADO_EJECUCION = { Pendiente: 1, 'En curso': 2, Realizado: 3, Cancelado: 4 };
+
+// Columnas ordenables de la pestaña «Mantenimientos» (claves = `campo` de las
+// cabeceras en pages/Mantenimientos.jsx). Las filas ya están en memoria.
+const ORDENES_INSTANCIAS = {
+  edificio: i => i.cliente_nombre,
+  tipo: i => i.tipo_servicio,
+  servicio: i => i.codigo_servicio,
+  // Con servicio, sus técnicos; sin él, el del plan que recibirá al crearse.
+  tecnico: i => (i.id_servicio ? i.tecnicos : i.tecnico_plan),
+  // «Programada»: el primer día de la grilla o, sin ella, la fecha programada
+  // (etiquetaProgramacion del frontend).
+  programada: i => ymdDeFecha(i.dias?.[0]?.fecha ?? i.fecha_programada),
+  inicio: i => i.fecha_inicio_real,
+  termino: i => i.fecha_fin_real,
+  dias: i => i.dias_ejecucion,
+  estado: i => RANGO_ESTADO_EJECUCION[i.estado_ejecucion] ?? null
+};
+
 const listarInstancias = async (req, res) => {
   try {
     const { id_plan, id_cliente, id_ascensor, estado_ejecucion, desde, hasta, q, numero_ot } = req.query;
@@ -1821,7 +1909,7 @@ const listarInstancias = async (req, res) => {
       ids_cliente, ids_ascensor, estado_ejecucion, desde, hasta, q, numero_ot,
       id_tecnico_filtro
     });
-    const resultado = paginarArray(todas, req.query);
+    const resultado = paginarArray(todas, req.query, { ordenes: ORDENES_INSTANCIAS });
     // El precio de cada ocurrencia solo viaja a los roles que pueden verlo
     // (mismo criterio que el resto de módulos): el técnico recibe la instancia
     // sin datos económicos. Se sanea solo la página devuelta.

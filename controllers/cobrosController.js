@@ -1,7 +1,7 @@
 const prisma = require('../config/prisma');
 const { registrarAuditoria } = require('../utils/auditoria');
 const { cambiarEstadoServicio, estadoServicioDesdeCobro, estaServicioFinalizado, resincronizarServicioConCobro } = require('../utils/estadoServicio');
-const { diffDiasLima, parseYMDLima, parseYMDFinDiaLima, inicioDelDiaLima } = require('../utils/tiempo');
+const { diffDiasLima, parseYMDLima, parseYMDFinDiaLima, inicioDelDiaLima, ymdLima } = require('../utils/tiempo');
 const { sincronizarRecordatorioCobro } = require('../utils/recordatoriosAuto');
 const { paginarArray } = require('../utils/paginacion');
 const { METODOS_PAGO, METODOS_PAGO_CODIGOS, METODOS_REQUIEREN_CUENTA, MONEDA_POR_DEFECTO, normalizarMoneda } = require('../utils/catalogosBancarios');
@@ -85,49 +85,46 @@ function facturaVigente(cobro) {
   );
 }
 
+// RUC / DNI del cliente tal como lo pintan las tablas ("RUC 20…").
+const documentoCliente = (cliente) => (
+  cliente?.numero_documento ? `${cliente.tipo_documento || ''} ${cliente.numero_documento}`.trim() : null
+);
+
+// Celda «Servicio» de un cobro o cuota de plan (sin servicio propio).
+const etiquetaPlan = (plan) => `Plan de mantenimiento${plan ? ` #${plan.id}` : ''}`;
+
 /**
- * Ordena el array de cobros (ya con métricas calculadas) por la columna pedida.
- * Las columnas que pueden ser null se relegan al final independientemente de la
- * dirección, para que el usuario nunca pierda los registros con dato faltante
- * arriba de la lista. El criterio del campo "servicio" es el código completo
- * (SRV-YYYY-NNNNNN); como el correlativo está zero-padded, la comparación
- * lexicográfica refleja el orden correlativo dentro del mismo año.
+ * Columnas ordenables de Gestión de cobros (paginarArray, sobre las filas ya
+ * calculadas): cada valor es el que muestra su celda en Cobros.jsx. Los vacíos
+ * van al final en ambos sentidos (utils/ordenValores.js).
  */
-function ordenarCobros(arr, orden, direccion) {
-  const dir = direccion === 'desc' ? -1 : 1;
-  const getters = {
-    cliente: c => (c.cliente?.nombre || '').toLowerCase(),
-    // Serie y correlativo de la factura vigente ("F001-000123"). Como el
-    // correlativo va zero-padded, comparar el texto ya respeta el orden numérico
-    // dentro de cada serie. Los cobros aún sin factura caen al final (el
-    // comparador de abajo releva los vacíos).
-    factura: c => facturaVigente(c)?.numero_factura || '',
-    proyecto: c => (c.servicio?.titulo || '').toLowerCase(),
-    servicio: c => c.servicio?.codigo || '',
-    ot: c => c.servicio?.numero_ot || '',
-    precio: c => Number(c.monto_total || 0),
-    abonos: c => Number(c.total_abonado || 0),
-    cuotas: c => Number(c.cuotas_pagadas || 0),
-    saldo: c => Number(c.saldo_pendiente || 0),
-    proximo: c => c.fecha_proximo_abono ? new Date(c.fecha_proximo_abono).getTime() : null,
-    mora: c => Number(c.dias_mora || 0),
-    estado: c => c.estado_cobro || ''
-  };
-  const getter = getters[orden];
-  if (!getter) return arr;
-  const vacio = v => v === null || v === undefined || v === '';
-  return arr.slice().sort((a, b) => {
-    const va = getter(a);
-    const vb = getter(b);
-    const aVacio = vacio(va);
-    const bVacio = vacio(vb);
-    if (aVacio && bVacio) return 0;
-    if (aVacio) return 1;
-    if (bVacio) return -1;
-    if (typeof va === 'number' && typeof vb === 'number') return (va - vb) * dir;
-    return String(va).localeCompare(String(vb)) * dir;
-  });
-}
+const ORDENES_COBROS = {
+  // «Fecha de servicio»: la programación, la fecha principal de la celda.
+  fecha_servicio: c => c.fecha_programacion,
+  // Emisión y número de la factura vigente, la que muestra la fila.
+  fecha_emision: c => facturaVigente(c)?.fecha_emision,
+  factura: c => facturaVigente(c)?.numero_factura,
+  documento: c => documentoCliente(c.cliente),
+  cliente: c => c.cliente?.nombre,
+  // Mismo edificio que la celda: el primero de los ascensores del servicio o del plan.
+  edificio: c => (c.servicio?.ascensores || c.mantenimiento_plan?.ascensores || [])
+    .map(a => a.ascensor?.edificio?.nombre).find(Boolean),
+  tipo_servicio: c => c.servicio?.tipo_servicio?.nombre || c.mantenimiento_plan?.tipo_servicio?.nombre,
+  servicio: c => (c.servicio ? c.servicio.codigo : etiquetaPlan(c.mantenimiento_plan)),
+  // Con archivo de OT pero sin número, la celda muestra «OT».
+  ot: c => c.servicio?.numero_ot || (c.servicio?.archivo_ot ? 'OT' : null),
+  precio: c => c.monto_total,
+  abonos: c => c.total_abonado,
+  saldo: c => c.saldo_pendiente,
+  // «Cuenta del abono»: la primera de la lista (la de mayor importe).
+  cuenta: c => c.abonos_por_cuenta?.[0]?.label,
+  estado: c => c.estado_cobro,
+  // «Cuotas (P/T)»: por las pagadas.
+  cuotas: c => c.cuotas_pagadas,
+  proximo: c => c.fecha_proximo_abono,
+  // Sin mora la celda muestra «—»: cuenta como vacío.
+  mora: c => (c.dias_mora > 0 ? c.dias_mora : null)
+};
 
 /**
  * Persiste el estado real del cobro (Vencido / En mora) cuando aplica.
@@ -214,8 +211,7 @@ const listar = async (req, res) => {
       id_cliente, id_tipo_servicio, id_proyecto,
       tipo_categoria, situacion_cobro, por_cobrar, banco, id_cuenta_bancaria,
       moneda, monto_min, monto_max, numero_cuotas,
-      aprobacion_desde, aprobacion_hasta,
-      orden, direccion
+      aprobacion_desde, aprobacion_hasta
     } = req.query;
 
     // Solo cobros con importe: los de S/ 0.00 (gratuitos, planes sin ningún mes
@@ -364,12 +360,11 @@ const listar = async (req, res) => {
     if (pagados === '1') data = data.filter(c => Number(c.saldo_pendiente) === 0);
     if (pendientes === '1') data = data.filter(c => Number(c.saldo_pendiente) > 0);
 
-    if (orden) data = ordenarCobros(data, orden, direccion);
-
     // El resumen se calcula sobre `data` YA FILTRADA y ANTES de paginar: los
     // indicadores describen todo el recorte que el usuario eligió, no las 25
-    // filas que alcanza a ver.
-    res.json({ ...paginarArray(data, req.query), resumen_cobranza: resumenCobranza(data) });
+    // filas que alcanza a ver. El orden por columna (`sort`/`dir`) se aplica a
+    // todo el recorte antes de cortar la página.
+    res.json({ ...paginarArray(data, req.query, { ordenes: ORDENES_COBROS }), resumen_cobranza: resumenCobranza(data) });
   } catch (err) {
     console.error(err);
     res.status(500).json({ error: 'Error al listar cobros' });
@@ -1207,6 +1202,44 @@ function cuotaVencida(cuota, ahora = new Date()) {
 }
 
 /**
+ * Etiqueta de la columna «Estado» de la bandeja de cuotas por facturar. Espejo
+ * EXACTO de estadoCuota() en CuotasNoFacturadas.jsx (la que pinta la celda):
+ * sirve para ordenar por lo que se ve. Si cambia una, cambiar la otra.
+ */
+function etiquetaEstadoCuotaPorFacturar(f, hoyKey) {
+  if (f.estado_cuota === 'Pagada' || Number(f.monto_pagado) >= Number(f.monto)) return 'Pagada';
+  if (f.vencida) return 'Vencida';
+  const diasDif = Math.floor((new Date(f.fecha_vencimiento) - new Date(hoyKey)) / 86400000);
+  if (diasDif <= 7) return 'Próxima';
+  if (Number(f.monto_pagado) > 0) return 'Parcial';
+  return 'Pendiente';
+}
+
+/**
+ * Columnas ordenables de la bandeja de cuotas por facturar (paginarArray, sobre
+ * las filas ya armadas): cada valor es el que muestra su celda.
+ */
+function ordenesCuotasPorFacturar(ahora) {
+  const hoyKey = ymdLima(ahora);
+  return {
+    cliente: f => f.cliente?.nombre,
+    documento: f => documentoCliente(f.cliente),
+    edificio: f => f.edificio,
+    proyecto: f => f.servicio?.titulo || (f.mantenimiento_plan ? 'Plan de mantenimiento' : null),
+    servicio: f => (f.servicio ? f.servicio.codigo : etiquetaPlan(f.mantenimiento_plan)),
+    tipo_servicio: f => f.tipo_servicio,
+    // «Cuota»: el número de la etiqueta («Mes 3 · …» en un plan, «2/4» en el resto).
+    cuota: f => f.detalle_mensual?.numero_mes ?? f.numero_cuota,
+    vencimiento: f => f.fecha_vencimiento,
+    registro: f => f.fecha_registro,
+    monto: f => f.monto,
+    // Sin pagos la celda muestra «—»: cuenta como vacío.
+    pagado: f => (Number(f.monto_pagado) > 0 ? f.monto_pagado : null),
+    estado: f => etiquetaEstadoCuotaPorFacturar(f, hoyKey)
+  };
+}
+
+/**
  * Cuotas PENDIENTES DE FACTURAR (Gestión de cobros → pestaña "Por facturar").
  *
  * Una cuota está pendiente de facturar cuando su cobro NO tiene una factura
@@ -1219,13 +1252,14 @@ function cuotaVencida(cuota, ahora = new Date()) {
  * cliente, el proyecto/servicio o plan y el tipo, para saber qué falta facturar
  * y en qué fecha. Filtros: q (cliente/servicio/documento), id_cliente,
  * id_proyecto, tipo_categoria, moneda, rango de fecha_vencimiento, vencidas
- * ('1' = solo las vencidas, ver cuotaVencida) y orden.
+ * ('1' = solo las vencidas, ver cuotaVencida) y orden por columna (sort/dir,
+ * ver ordenesCuotasPorFacturar).
  */
 const cuotasNoFacturadas = async (req, res) => {
   try {
     const {
       q, id_cliente, id_proyecto, tipo_categoria, moneda,
-      fecha_desde, fecha_hasta, vencidas, orden, direccion
+      fecha_desde, fecha_hasta, vencidas
     } = req.query;
     const ahora = new Date();
 
@@ -1364,31 +1398,7 @@ const cuotasNoFacturadas = async (req, res) => {
     const cuotasVencidas = filas.filter(f => f.vencida).length;
     if (vencidas === '1') filas = filas.filter(f => f.vencida);
 
-    if (orden) {
-      const dir = direccion === 'desc' ? -1 : 1;
-      const getters = {
-        cliente: f => (f.cliente?.nombre || '').toLowerCase(),
-        proyecto: f => (f.servicio?.titulo || '').toLowerCase(),
-        servicio: f => f.servicio?.codigo || '',
-        vencimiento: f => (f.fecha_vencimiento ? new Date(f.fecha_vencimiento).getTime() : null),
-        monto: f => Number(f.monto || 0),
-        cuota: f => Number(f.numero_cuota || 0)
-      };
-      const getter = getters[orden];
-      if (getter) {
-        const vacio = v => v === null || v === undefined || v === '';
-        filas = filas.slice().sort((a, b) => {
-          const va = getter(a), vb = getter(b);
-          if (vacio(va) && vacio(vb)) return 0;
-          if (vacio(va)) return 1;
-          if (vacio(vb)) return -1;
-          if (typeof va === 'number' && typeof vb === 'number') return (va - vb) * dir;
-          return String(va).localeCompare(String(vb)) * dir;
-        });
-      }
-    }
-
-    const resultado = paginarArray(filas, req.query);
+    const resultado = paginarArray(filas, req.query, { ordenes: ordenesCuotasPorFacturar(ahora) });
     resultado.resumen = {
       total_cuotas: filas.length,
       cuotas_vencidas: cuotasVencidas,
