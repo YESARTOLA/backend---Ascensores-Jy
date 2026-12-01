@@ -12,7 +12,7 @@ const { validarConsistenciaAsignaciones } = require('../utils/asignacionesValida
 const { ESTADO_SERVICIO_CANCELADO } = require('../utils/estadoServicio');
 const { ESTADO_EMERGENCIA_INICIAL, ESTADOS_EMERGENCIA } = require('../utils/estadoAtencion');
 const { historialDeEmergencia } = require('../utils/historialCambios');
-const { whereFiltrosAtencion } = require('../utils/filtrosAtencion');
+const { whereFiltrosAtencion, tecnicosAsignadosEn } = require('../utils/filtrosAtencion');
 const { whereServicioAsignadoSiTecnico } = require('../utils/visibilidadCalendario');
 const { subtipoPorDefectoDeModulo, clasificarTipoServicio } = require('../utils/clasificacionServicio');
 const { visibilidadPorAscensorWhere, aplicarVisibilidadWhere } = require('../utils/visibilidadEdificio');
@@ -258,6 +258,18 @@ const listar = async (req, res) => {
   } catch (err) {
     console.error(err);
     res.status(500).json({ error: 'Error al listar emergencias' });
+  }
+};
+
+// Opciones del filtro «Técnico»: quienes figuran asignados en las emergencias
+// que este usuario ve (utils/filtrosAtencion.js → tecnicosAsignadosEn).
+const listarTecnicos = async (req, res) => {
+  try {
+    const data = await tecnicosAsignadosEn(prisma, 'emergencia', whereEmergenciasVisibles(req.user));
+    res.json({ data });
+  } catch (err) {
+    console.error('[emergencias.listarTecnicos]', err);
+    res.status(500).json({ error: 'Error al listar técnicos de emergencias' });
   }
 };
 
@@ -720,6 +732,6 @@ const historial = async (req, res) => {
 };
 
 module.exports = {
-  listar, obtener, crear, actualizar, eliminar, cambiarUrgencia, historial,
+  listar, listarTecnicos, obtener, crear, actualizar, eliminar, cambiarUrgencia, historial,
   listarArchivos, agregarArchivos, eliminarArchivo
 };

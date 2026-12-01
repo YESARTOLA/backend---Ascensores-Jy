@@ -46,4 +46,26 @@ function whereFiltrosAtencion(query = {}) {
   return condiciones.length ? { servicio: { is: { AND: condiciones } } } : null;
 }
 
-module.exports = { whereFiltrosAtencion };
+/**
+ * Opciones del filtro «Técnico»: las fichas con asignación activa en algún caso
+ * VISIBLE del módulo, es decir exactamente los nombres que puede pintar la
+ * columna Técnico de la tabla (y que `id_tecnico` sabe filtrar).
+ *
+ * No se acota a usuarios con rol Técnico ni a fichas activas: la columna
+ * muestra a cualquiera que esté asignado (fichas sin usuario, arquitectas,
+ * técnicos dados de baja…), y el filtro debe poder encontrarlos a todos.
+ *
+ *   relacion      — 'correctivo' | 'emergencia' (relación 1:1 del servicio).
+ *   whereVisibles — la misma cláusula de visibilidad que usa el listado.
+ */
+function tecnicosAsignadosEn(prisma, relacion, whereVisibles) {
+  return prisma.tbl_tecnicos.findMany({
+    where: {
+      asignaciones: { some: { estado: 1, servicio: { [relacion]: { is: whereVisibles } } } }
+    },
+    select: { id: true, nombre: true },
+    orderBy: { nombre: 'asc' }
+  });
+}
+
+module.exports = { whereFiltrosAtencion, tecnicosAsignadosEn };

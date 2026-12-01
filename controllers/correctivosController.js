@@ -38,7 +38,7 @@ const { paginar, nulosAlFinal } = require('../utils/paginacion');
 const { validarConsistenciaAsignaciones } = require('../utils/asignacionesValidaciones');
 const { esServicioEditable, esCorrectivoCerrado } = require('../utils/estadoServicio');
 const { ESTADO_CORRECTIVO_INICIAL, ESTADOS_CORRECTIVO } = require('../utils/estadoAtencion');
-const { whereFiltrosAtencion } = require('../utils/filtrosAtencion');
+const { whereFiltrosAtencion, tecnicosAsignadosEn } = require('../utils/filtrosAtencion');
 const {
   PRIORIDAD_SERVICIO, urgenciaParaAlta, urgenciaParaEdicion, rangoUrgencia, cambiarUrgenciaHandler
 } = require('../utils/urgenciaAtencion');
@@ -230,6 +230,18 @@ const listar = async (req, res) => {
   } catch (err) {
     console.error('[correctivos.listar]', err);
     res.status(500).json({ error: 'Error al listar correctivos' });
+  }
+};
+
+// Opciones del filtro «Técnico»: quienes figuran asignados en los correctivos
+// que este usuario ve (utils/filtrosAtencion.js → tecnicosAsignadosEn).
+const listarTecnicos = async (req, res) => {
+  try {
+    const data = await tecnicosAsignadosEn(prisma, 'correctivo', whereCorrectivosVisibles(req.user));
+    res.json({ data });
+  } catch (err) {
+    console.error('[correctivos.listarTecnicos]', err);
+    res.status(500).json({ error: 'Error al listar técnicos de correctivos' });
   }
 };
 
@@ -657,6 +669,6 @@ const cambiarUrgencia = cambiarUrgenciaHandler({
 });
 
 module.exports = {
-  listar, obtener, crear, actualizar, eliminar, cambiarUrgencia,
+  listar, listarTecnicos, obtener, crear, actualizar, eliminar, cambiarUrgencia,
   listarArchivos, agregarArchivos, eliminarArchivo
 };

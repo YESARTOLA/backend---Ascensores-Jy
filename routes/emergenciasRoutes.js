@@ -12,6 +12,8 @@ router.use(verificarToken);
 router.use(requiereAlcance('servicio'));
 
 router.get('/', c.listar);
+// Opciones del filtro «Técnico» (antes de '/:id' para que no se lea como id).
+router.get('/tecnicos', c.listarTecnicos);
 
 // Adjuntos de contexto. Declarados ANTES de '/:id' para que Express no capture
 // "archivos" como un id.
