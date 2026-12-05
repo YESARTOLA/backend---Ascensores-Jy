@@ -98,7 +98,6 @@ model tbl_usuarios {
   leads_como_vendedor        tbl_leads[]              @relation("LeadVendedor")
   leads_cotizaciones_subidas tbl_leads_cotizaciones[] @relation("LeadCotizacionRegistrador")
   leads_documentos_subidos   tbl_leads_archivos[]     @relation("LeadArchivoRegistrador")
-  atenciones_responsable     tbl_atenciones_rapidas[] @relation("AtencionResponsable")
   recordatorios_recibidos    tbl_recordatorios[]      @relation("RecordatorioDestino")
 }
 
@@ -153,7 +152,6 @@ model tbl_clientes {
   historial                    tbl_clientes_historial[]
   mantenimientos               tbl_mantenimientos_planes[]
   leads                        tbl_leads[]
-  atenciones_rapidas           tbl_atenciones_rapidas[]
   correctivos                  tbl_correctivos[]
   cotizaciones                 tbl_cotizaciones[]
   archivos                     tbl_clientes_archivos[]
@@ -326,7 +324,6 @@ model tbl_ascensores {
   mantenimientos_programacion      tbl_mantenimientos_programacion[]
   historial                        tbl_ascensores_historial[]
   precios                          tbl_ascensores_precios[]
-  atenciones_rapidas               tbl_atenciones_rapidas[]
   correctivos                      tbl_correctivos[]
   cotizaciones_ascensores          tbl_cotizaciones_ascensores[]
 }
@@ -382,12 +379,13 @@ model tbl_tipos_ascensor {
 // ---------------------------------------------------------------------
 
 model tbl_ubigeo_peru {
-  id           Int         @id @default(autoincrement())
-  codigo       String      @unique @db.VarChar(6)
-  departamento String      @db.VarChar(80)
-  provincia    String      @db.VarChar(80)
-  distrito     String      @db.VarChar(80)
+  id           Int               @id @default(autoincrement())
+  codigo       String            @unique @db.VarChar(6)
+  departamento String            @db.VarChar(80)
+  provincia    String            @db.VarChar(80)
+  distrito     String            @db.VarChar(80)
   leads        tbl_leads[]
+  proveedores  tbl_proveedores[]
 }
 
 // ---------------------------------------------------------------------
@@ -976,10 +974,6 @@ model tbl_emergencias_archivos {
 }
 
 // ---------------------------------------------------------------------
-// ATENCIÓN RÁPIDA
-// ---------------------------------------------------------------------
-
-// ---------------------------------------------------------------------
 // CORRECTIVOS
 // Registro de mantenimientos correctivos (reparación reactiva no urgente).
 // Patrón equivalente a Emergencias pero con default de urgencia media y sin
@@ -1029,32 +1023,34 @@ model tbl_correctivos_archivos {
   @@index([id_correctivo])
 }
 
-model tbl_atenciones_rapidas {
-  id                     Int             @id @default(autoincrement())
-  nombre_contacto        String          @db.VarChar(150)
-  telefono               String          @db.VarChar(30)
-  mensaje_rapido         String?
-  tipo_solicitud         String?         @db.VarChar(100)
-  // Responsable de la atención: debe ser un USUARIO del sistema (no texto libre).
-  // Se conserva `responsable` (texto) para registros antiguos; los nuevos usan
-  // id_responsable_usuario.
-  responsable            String?         @db.VarChar(150)
-  id_responsable_usuario Int?
-  nivel_urgencia         String          @default("media") @db.VarChar(20)
-  estado_atencion        String          @default("nueva") @db.VarChar(30)
-  id_cliente             Int?
-  id_ascensor            Int?
-  id_tecnico_asignado    Int?
-  id_servicio_convertido Int?
-  observaciones          String?
-  estado                 Int             @default(1)
+// ---------------------------------------------------------------------
+// PROVEEDORES
+// Registro de proveedores (reemplaza al antiguo módulo «Atención rápida»,
+// eliminado junto con sus datos). Reglas en utils/proveedores.js.
+// ---------------------------------------------------------------------
+
+model tbl_proveedores {
+  id                     Int              @id @default(autoincrement())
+  // Al menos uno de los dos: empresa (razón social) o persona (nombre).
+  razon_social           String?          @db.VarChar(200)
+  nombre                 String?          @db.VarChar(150)
+  // RUC (11 dígitos) o DNI (8): el tipo se deduce del largo.
+  numero_documento       String?          @db.VarChar(11)
+  // Servicios que ofrece: Venta, Reparación, Pintura, Soldador u otros.
+  servicios              String[]         @default([])
+  producto               String?
+  direccion              String?
+  // Distrito (y con él su provincia) del catálogo de ubigeo.
+  codigo_ubigeo          String?          @db.VarChar(6)
+  telefono               String?          @db.VarChar(30)
+  estado                 Int              @default(1)
   user_id_registration   Int?
-  date_time_registration DateTime?       @default(now()) @db.Timestamptz(6)
+  date_time_registration DateTime?        @default(now()) @db.Timestamptz(6)
   user_id_modification   Int?
-  date_time_modification DateTime?       @db.Timestamptz(6)
-  cliente                tbl_clientes?   @relation(fields: [id_cliente], references: [id])
-  ascensor               tbl_ascensores? @relation(fields: [id_ascensor], references: [id])
-  responsable_usuario    tbl_usuarios?   @relation("AtencionResponsable", fields: [id_responsable_usuario], references: [id])
+  date_time_modification DateTime?        @db.Timestamptz(6)
+  ubigeo                 tbl_ubigeo_peru? @relation(fields: [codigo_ubigeo], references: [codigo])
+
+  @@index([numero_documento])
 }
 
 // ---------------------------------------------------------------------

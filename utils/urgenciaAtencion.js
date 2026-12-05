@@ -12,7 +12,7 @@
  *
  * Los registros anteriores conservan su valor antiguo (alta / media / baja):
  * se muestran tal cual como «valor anterior» y se reemplazan al elegir una de
- * las opciones nuevas. Atención rápida sigue con sus niveles de siempre.
+ * las opciones nuevas.
  *
  * Espejo en el frontend: src/utils/urgenciaAtencion.js.
  */

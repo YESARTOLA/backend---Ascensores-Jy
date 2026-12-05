@@ -206,11 +206,11 @@ function ascensorEdificioAlcanceWhere(user) {
 
 /**
  * Fragmento para una entidad con relación DIRECTA a un ascensor (emergencias,
- * correctivos, atenciones rápidas). Opciones:
+ * correctivos). Opciones:
  *   - relacion: nombre de la relación al ascensor (por defecto 'ascensor').
  *   - fk: campo escalar del id de ascensor (por defecto 'id_ascensor').
- *   - permitirSinAscensor: si el registro puede no tener ascensor (atención
- *     rápida), no se oculta cuando no depende de ningún edificio (mismo criterio
+ *   - permitirSinAscensor: si el registro puede no tener ascensor (FK
+ *     opcional), no se oculta cuando no depende de ningún edificio (mismo criterio
  *     que la visibilidad por estado).
  */
 function porAscensorEdificioWhere(user, { relacion = 'ascensor', fk = 'id_ascensor', permitirSinAscensor = false } = {}) {

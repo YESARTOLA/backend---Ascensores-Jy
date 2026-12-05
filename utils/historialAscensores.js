@@ -2,14 +2,14 @@
  * Historial de registros POR ASCENSOR — punto único de la verdad del módulo
  * «Historial» (pestaña «Por ascensor»): cuántos mantenimientos, correctivos,
  * emergencias, atenciones rápidas, proyectos, observaciones y alertas tiene cada
- * ascensor, con quién los registró y cuándo.
+ * ascensor, con quién los registró y cuándo. («Atenciones rápidas» son los
+ * servicios cuyo subtipo tiene ese módulo; el antiguo módulo de llamadas se
+ * retiró.)
  *
  * DE DÓNDE SALE CADA REGISTRO
  *   Cada módulo cuenta lo que muestra su propia pantalla:
  *   - Emergencias       → tbl_emergencias.
  *   - Correctivos       → tbl_correctivos.
- *   - Atenciones rápidas→ tbl_atenciones_rapidas (solo las ligadas a un ascensor,
- *                         directo o por el servicio en que se convirtieron).
  *   - Servicios sin fila en esos módulos → por su clasificación
  *     (utils/clasificacionServicio.js): proyecto, o el módulo de su subtipo
  *     (mantenimiento, correctivo, emergencia, atención rápida). Así entran las
@@ -18,9 +18,7 @@
  *     alerta cuentan además como «Alerta» (subconjunto de las observaciones).
  *
  *   Un servicio de emergencia/correctivo ya está representado por su fila del
- *   módulo y no se cuenta dos veces. Una atención rápida convertida en un
- *   servicio de OTRO módulo son dos registros (la llamada y el trabajo); si el
- *   servicio es de atención rápida, es el mismo registro.
+ *   módulo y no se cuenta dos veces.
  *
  * POR ASCENSOR
  *   Un servicio que cubre varios ascensores cuenta una vez en cada uno (la fila
@@ -36,9 +34,6 @@
  *     observaciones) en los que tiene asignación activa.
  *   - Contabilidad: sin observaciones ni alertas (no ve el detalle técnico; ver
  *     observacionesServicioController.listar).
- *   - Atención rápida como módulo: solo los roles que lo tienen en el menú
- *     (super_admin, admin, coordinador). Para el resto, los servicios de
- *     atención rápida que sí pueden ver entran por su clasificación.
  *   - Ámbito: sin Servicios no hay mantenimientos/correctivos/emergencias/
  *     atenciones; sin Proyectos no hay proyectos.
  */
@@ -74,7 +69,6 @@ const TIPOS_HISTORIAL = [
 const ETIQUETA_SINGULAR = Object.fromEntries(TIPOS_HISTORIAL.map(t => [t.codigo, t.singular]));
 
 const MODULOS_SERVICIO = ['mantenimiento', 'correctivo', 'emergencia', 'atencion_rapida'];
-const ROLES_MODULO_ATENCION = ['super_admin', 'admin', 'coordinador'];
 const ROLES_SIN_OBSERVACIONES = ['contabilidad'];
 // Roles que entran al módulo Historial (el menú lo muestra a todos salvo los
 // roles comerciales, que tienen su propio menú).
@@ -216,20 +210,12 @@ async function cargarHistorialAscensores(user, filtros = {}) {
       ...(asignado ? [{ servicio: { is: asignado } }] : [])
     ]
   };
-  const verAtenciones = ver('atencion_rapida') && ROLES_MODULO_ATENCION.includes(user.rol_codigo);
-
-  const [emergencias, correctivos, atenciones, servicios, observaciones] = await Promise.all([
+  const [emergencias, correctivos, servicios, observaciones] = await Promise.all([
     ver('emergencia')
       ? prisma.tbl_emergencias.findMany({ where: whereModulo, include: { servicio: { select: SELECT_SERVICIO } } })
       : [],
     ver('correctivo')
       ? prisma.tbl_correctivos.findMany({ where: whereModulo, include: { servicio: { select: SELECT_SERVICIO } } })
-      : [],
-    verAtenciones
-      ? prisma.tbl_atenciones_rapidas.findMany({
-          where: { estado: 1, OR: [{ id_ascensor: { in: ids } }, { id_servicio_convertido: { not: null } }] },
-          include: { responsable_usuario: { select: { nombres: true } } }
-        })
       : [],
     prisma.tbl_servicios_proyectos.findMany({ where: servicioVisible, select: SELECT_SERVICIO }),
     ver('observacion')
@@ -243,32 +229,15 @@ async function cargarHistorialAscensores(user, filtros = {}) {
       : []
   ]);
 
-  // Servicios en que se convirtieron las atenciones: su junction da los
-  // ascensores y su módulo decide si son el mismo registro.
-  const serviciosPorId = new Map(servicios.map(s => [s.id, s]));
-  const idsConvertidos = [...new Set(atenciones.map(a => a.id_servicio_convertido).filter(Boolean))]
-    .filter(id => !serviciosPorId.has(id));
-  if (idsConvertidos.length > 0) {
-    const extra = await prisma.tbl_servicios_proyectos.findMany({
-      where: { id: { in: idsConvertidos }, estado: 1 },
-      select: SELECT_SERVICIO
-    });
-    extra.forEach(s => serviciosPorId.set(s.id, s));
-  }
-
   // Servicios ya representados por la fila de su módulo.
   const representados = new Set([
     ...emergencias.map(e => e.id_servicio),
-    ...correctivos.map(c => c.id_servicio),
-    ...atenciones
-      .filter(a => serviciosPorId.get(a.id_servicio_convertido)?.tipo_servicio?.modulo_asociado === 'atencion_rapida')
-      .map(a => a.id_servicio_convertido)
+    ...correctivos.map(c => c.id_servicio)
   ].filter(Boolean));
 
   const usuarios = await mapaUsuariosPorId([
     ...emergencias.map(e => e.user_id_registration),
     ...correctivos.map(c => c.user_id_registration),
-    ...atenciones.map(a => a.user_id_registration),
     ...servicios.map(s => s.user_id_registration),
     ...observaciones.flatMap(o => [o.registrada_por ?? o.user_id_registration, o.atendida_por])
   ]);
@@ -308,22 +277,6 @@ async function cargarHistorialAscensores(user, filtros = {}) {
       titulo: c.falla, detalle: c.observaciones || null,
       urgencia: c.nivel_urgencia, estado: c.estado_correctivo,
       servicio: formaServicio(c.servicio), tecnicos: tecnicosDe(c.servicio), ejecucion: ejecucionDe(c.servicio)
-    });
-  }
-  for (const a of atenciones) {
-    const conv = a.id_servicio_convertido ? serviciosPorId.get(a.id_servicio_convertido) : null;
-    emitir([a.id_ascensor, ...ascensoresDe(conv)].filter(Boolean), {
-      tipo: 'atencion_rapida', origen: 'atencion', id_origen: a.id,
-      fecha: a.date_time_registration, fecha_es_dia: false,
-      fecha_registro: a.date_time_registration,
-      registrado_por: persona(a.user_id_registration),
-      titulo: a.mensaje_rapido || a.tipo_solicitud || `Atención de ${a.nombre_contacto}`,
-      detalle: [a.tipo_solicitud && a.mensaje_rapido ? a.tipo_solicitud : null,
-        `Contacto: ${a.nombre_contacto}${a.telefono ? ` · ${a.telefono}` : ''}`,
-        a.observaciones || null].filter(Boolean).join(' · '),
-      responsable: a.responsable_usuario?.nombres || a.responsable || null,
-      urgencia: a.nivel_urgencia, estado: a.estado_atencion,
-      servicio: formaServicio(conv), tecnicos: tecnicosDe(conv), ejecucion: ejecucionDe(conv)
     });
   }
   for (const s of servicios) {
@@ -372,7 +325,7 @@ function textoBusqueda(r) {
   return [
     r.ascensor?.codigo, r.ascensor?.ubicacion, r.ascensor?.edificio?.nombre, r.ascensor?.cliente?.nombre,
     ETIQUETA_SINGULAR[r.tipo], r.alerta ? 'alerta' : null,
-    r.titulo, r.detalle, r.estado, r.urgencia, r.responsable,
+    r.titulo, r.detalle, r.estado, r.urgencia,
     r.servicio?.codigo, r.servicio?.numero_ot, r.servicio?.subtipo,
     r.tecnicos, r.registrado_por?.nombres, r.atendida?.por?.nombres,
     ...(r.destinatarios_alerta || [])

@@ -11,7 +11,7 @@
  *     único conjunto (misma selección y misma secuencia que un edificio). Así un
  *     servicio que cubre dos edificios del mismo cliente se va entero.
  *   - Lo que cuelga del cliente aunque no pase por sus ascensores: servicios,
- *     planes, emergencias, correctivos y atenciones rápidas con su id_cliente, y
+ *     planes, emergencias y correctivos con su id_cliente, y
  *     sus cobros y facturas sueltos (sin servicio ni plan).
  *   - Sus cotizaciones: quedan Anuladas (estado = 0), igual que al eliminar una
  *     cotización. Sus servicios generados ya caen en el punto anterior.
@@ -67,12 +67,11 @@ async function seleccionarImpactoCliente(db, idCliente) {
   const base = await seleccionarImpactoAscensores(db, ascensores);
 
   const delCliente = { id_cliente: idCliente, estado: 1 };
-  const [servicios, planes, emergencias, correctivos, atenciones, cotizaciones] = await Promise.all([
+  const [servicios, planes, emergencias, correctivos, cotizaciones] = await Promise.all([
     db.tbl_servicios_proyectos.findMany({ where: delCliente, include: INCLUDE_SERVICIO_DESAFECTACION }),
     db.tbl_mantenimientos_planes.findMany({ where: delCliente, ...SOLO_ID }),
     db.tbl_emergencias.findMany({ where: delCliente, ...SOLO_ID }),
     db.tbl_correctivos.findMany({ where: delCliente, ...SOLO_ID }),
-    db.tbl_atenciones_rapidas.findMany({ where: delCliente, ...SOLO_ID }),
     db.tbl_cotizaciones.findMany({ where: delCliente, ...SOLO_ID })
   ]);
 
@@ -93,7 +92,6 @@ async function seleccionarImpactoCliente(db, idCliente) {
     },
     emergencias: { aBaja: unir(base.emergencias.aBaja, emergencias) },
     correctivos: { aBaja: unir(base.correctivos.aBaja, correctivos) },
-    atenciones: { aBaja: unir(base.atenciones.aBaja, atenciones) },
     cotizaciones,
     ingresos: await contarIngresos(db, serviciosABaja, planesABaja, { idCliente })
   };

@@ -103,7 +103,7 @@ app.use('/api/emergencias', require('./routes/emergenciasRoutes'));
 app.use('/api/correctivos', require('./routes/correctivosRoutes'));
 app.use('/api/mantenimientos', require('./routes/mantenimientosRoutes'));
 app.use('/api/leads', require('./routes/leadsRoutes'));
-app.use('/api/atenciones-rapidas', require('./routes/atencionesRapidasRoutes'));
+app.use('/api/proveedores', require('./routes/proveedoresRoutes'));
 app.use('/api/calendario', require('./routes/calendarioRoutes'));
 app.use('/api/recordatorios', require('./routes/recordatoriosRoutes'));
 app.use('/api/historial-ascensores', require('./routes/historialAscensoresRoutes'));

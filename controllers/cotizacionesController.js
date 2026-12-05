@@ -2054,8 +2054,8 @@ const aprobar = async (req, res) => {
       //     @unique). Si la cotización tiene multiascensor, la fila usa el
       //     PRIMER ascensor; los demás siguen vinculados via tbl_servicios_proyectos_ascensores.
       //   - mantenimiento: 1 plan por cada ascensor (planes son independientes).
-      //   - atencion_rapida: 1 registro con el contacto de la ficha del cliente
-      //     (el modal de aprobación no lo pide).
+      //   - atencion_rapida: sin registro aparte (el módulo se retiró); el
+      //     servicio queda solo en Servicios.
       await replicarEnModulo(tx, {
         servicio,
         tipoServicio: cot.subtipo_servicio,

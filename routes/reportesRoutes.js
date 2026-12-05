@@ -20,7 +20,6 @@ router.get('/mantenimientos-vencidos', c.mantenimientosVencidos);
 router.get('/mantenimientos-cumplidos', c.mantenimientosCumplidos);
 router.get('/emergencias-atendidas', c.emergenciasAtendidas);
 router.get('/correctivos', c.correctivos);
-router.get('/atenciones-rapidas', c.atencionesRapidas);
 router.get('/servicios-finalizados', c.serviciosFinalizados);
 router.get('/historial-tecnico-ascensor', c.historialTecnicoAscensor);
 router.get('/mantenimientos-por-cliente', c.mantenimientosPorCliente);

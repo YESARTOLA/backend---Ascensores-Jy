@@ -19,7 +19,7 @@
  *   - El cobro y las facturas de cada plan que se elimina (los planes facturan
  *     en un cobro único con id_servicio nulo, así que no los alcanza la cascada
  *     de servicio).
- *   - Emergencias, correctivos y atenciones rápidas de esos ascensores, con sus
+ *   - Emergencias y correctivos de esos ascensores, con sus
  *     eventos de calendario y recordatorios.
  *   - El edificio en sí.
  *
@@ -92,8 +92,7 @@ async function seleccionarImpactoAscensores(db, ascensores) {
       planes: { aBaja: [] },
       servicios: { aBaja: [], recalculados: [], intactos: [] },
       emergencias: { aBaja: [] },
-      correctivos: { aBaja: [] },
-      atenciones: { aBaja: [] }
+      correctivos: { aBaja: [] }
     };
   }
 
@@ -131,10 +130,9 @@ async function seleccionarImpactoAscensores(db, ascensores) {
 
   // --- Registros operativos con FK directa al ascensor ---
   const soloId = { select: { id: true } };
-  const [emergencias, correctivos, atenciones] = await Promise.all([
+  const [emergencias, correctivos] = await Promise.all([
     db.tbl_emergencias.findMany({ where: { id_ascensor: { in: idsAsc }, estado: 1 }, ...soloId }),
-    db.tbl_correctivos.findMany({ where: { id_ascensor: { in: idsAsc }, estado: 1 }, ...soloId }),
-    db.tbl_atenciones_rapidas.findMany({ where: { id_ascensor: { in: idsAsc }, estado: 1 }, ...soloId })
+    db.tbl_correctivos.findMany({ where: { id_ascensor: { in: idsAsc }, estado: 1 }, ...soloId })
   ]);
 
   return {
@@ -142,8 +140,7 @@ async function seleccionarImpactoAscensores(db, ascensores) {
     planes: { aBaja: planesABaja },
     servicios: { aBaja: serviciosABaja, recalculados: serviciosRecalculados, intactos: serviciosIntactos },
     emergencias: { aBaja: emergencias },
-    correctivos: { aBaja: correctivos },
-    atenciones: { aBaja: atenciones }
+    correctivos: { aBaja: correctivos }
   };
 }
 
@@ -204,7 +201,6 @@ function resumirImpacto(impacto) {
       servicios: impacto.servicios.aBaja.length,
       emergencias: impacto.emergencias.aBaja.length,
       correctivos: impacto.correctivos.aBaja.length,
-      atenciones_rapidas: impacto.atenciones.aBaja.length,
       cobros: impacto.ingresos.cobros,
       pagos: impacto.ingresos.pagos,
       facturas: impacto.ingresos.facturas,
@@ -297,13 +293,6 @@ async function bajaRegistrosOperativosEnTx(tx, impacto, stamp) {
       where: { id: { in: idsCorrectivos } }, data: { estado: 0, ...stamp }
     });
   }
-
-  const idsAtenciones = impacto.atenciones.aBaja.map(a => a.id);
-  if (idsAtenciones.length > 0) {
-    await tx.tbl_atenciones_rapidas.updateMany({
-      where: { id: { in: idsAtenciones } }, data: { estado: 0, ...stamp }
-    });
-  }
 }
 
 /**
@@ -330,7 +319,7 @@ async function bajaImpactoEnTx(tx, impacto, userId, ip, stamp, wasabiKeys, tecni
     );
   }
 
-  // 2) Emergencias, correctivos y atenciones rápidas.
+  // 2) Emergencias y correctivos.
   await bajaRegistrosOperativosEnTx(tx, impacto, stamp);
 
   // 3) Ingresos a nivel de plan. Va antes de la cascada por ascensor, que es

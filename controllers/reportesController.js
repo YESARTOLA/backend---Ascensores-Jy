@@ -19,7 +19,7 @@ const { ROLES_FINANZAS: ROLES_PRECIO, servicioSinPrecios } = require('../utils/v
 const { whereAscensorVisible } = require('../utils/eliminacionAscensor');
 
 // El usuario acotado solo a Proyectos no ve reportes de dominio Servicios
-// (emergencias, correctivos, mantenimientos, atención rápida).
+// (emergencias, correctivos, mantenimientos).
 /**
  * Frecuencias vigentes de un plan de mantenimiento, para los reportes.
  *
@@ -384,34 +384,6 @@ const correctivos = async (req, res) => {
   } catch (err) {
     console.error(err);
     res.status(500).json({ error: 'Error en reporte correctivos' });
-  }
-};
-
-const atencionesRapidas = async (req, res) => {
-  try {
-    if (sinAmbitoServicio(req)) return res.json({ data: [] });
-    const { desde, hasta, id_cliente, estado_atencion, nivel_urgencia, tipo_solicitud } = req.query;
-    const where = { estado: 1 };
-    if (desde || hasta) {
-      where.date_time_registration = {};
-      if (desde) where.date_time_registration.gte = parseYMDLima(desde);
-      if (hasta) where.date_time_registration.lte = parseYMDFinDiaLima(hasta);
-    }
-    if (id_cliente) where.id_cliente = Number(id_cliente);
-    if (estado_atencion) where.estado_atencion = estado_atencion;
-    if (nivel_urgencia) where.nivel_urgencia = nivel_urgencia;
-    if (tipo_solicitud) where.tipo_solicitud = tipo_solicitud;
-    const list = await prisma.tbl_atenciones_rapidas.findMany({
-      where, orderBy: { date_time_registration: 'desc' },
-      include: {
-        cliente: { select: { nombre: true } },
-        ascensor: { select: { codigo: true } }
-      }
-    });
-    res.json({ data: list });
-  } catch (err) {
-    console.error(err);
-    res.status(500).json({ error: 'Error en reporte atenciones rápidas' });
   }
 };
 
@@ -999,6 +971,6 @@ module.exports = {
   emergenciasAtendidas, mantenimientosCumplidos, serviciosFinalizados,
   pendientesDeCobro, cobrosVencidos, historialTecnicoAscensor,
   mantenimientosPorCliente, mantenimientosProgramadosSinServicio,
-  ingresosPorBanco, correctivos, atencionesRapidas,
+  ingresosPorBanco, correctivos,
   clientesEstadoEdificios
 };

@@ -165,14 +165,6 @@ function esServicioPostRevision(estadoServicio) {
   return ESTADOS_POST_EJECUCION.includes(estadoServicio);
 }
 
-// Catálogo de estados de la atención rápida. Los de emergencias y correctivos
-// viven en utils/estadoAtencion.js.
-const ESTADOS_ATENCION_RAPIDA = ['nueva', 'convertida', 'descartada'];
-
-function esAtencionRapidaConvertida(estado) {
-  return estado === 'convertida';
-}
-
 /**
  * Cambia estado_servicio dejando rastro en historial.
  *
@@ -373,7 +365,6 @@ module.exports = {
   estadoCorrectivoDesdeServicio,
   sincronizarEstadoAtencion,
   esCorrectivoCerrado,
-  esAtencionRapidaConvertida,
   ESTADO_SERVICIO_PENDIENTE,
   ESTADO_SERVICIO_ASIGNADO,
   ESTADO_SERVICIO_EN_CURSO,
@@ -385,7 +376,6 @@ module.exports = {
   ESTADOS_POST_EJECUCION,
   ESTADOS_EMERGENCIA,
   ESTADOS_CORRECTIVO,
-  ESTADOS_ATENCION_RAPIDA,
   ESTADO_ADMIN_EN_EJECUCION,
   ESTADO_ADMIN_PENDIENTE_REVISION,
   ESTADO_ADMIN_REVISADO,

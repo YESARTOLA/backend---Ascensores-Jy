@@ -101,7 +101,7 @@ async function main() {
     ['emergencias', 'Emergencias'],
     ['mantenimientos', 'Mantenimientos'],
     ['leads', 'Leads'],
-    ['atenciones_rapidas', 'Atención rápida'],
+    ['proveedores', 'Proveedores'],
     ['calendario', 'Calendario'],
     ['reportes', 'Reportes'],
     ['usuarios', 'Usuarios'],
@@ -137,7 +137,7 @@ async function main() {
     'emergencias.ver', 'emergencias.crear', 'emergencias.editar',
     'mantenimientos.ver', 'mantenimientos.crear', 'mantenimientos.editar',
     'leads.ver', 'leads.crear', 'leads.editar',
-    'atenciones_rapidas.ver', 'atenciones_rapidas.crear', 'atenciones_rapidas.editar',
+    'proveedores.ver', 'proveedores.crear', 'proveedores.editar',
     'calendario.ver', 'reportes.ver', 'entregas.ver'
   ]);
 

@@ -245,7 +245,7 @@ const cambiarEstado = async (req, res) => {
     if (!previo) return res.status(404).json({ error: 'Edificio no encontrado' });
 
     // Eliminar (baja lógica) arrastra en cascada ascensores, planes, servicios
-    // pendientes, emergencias, correctivos y atenciones rápidas abiertas,
+    // pendientes, emergencias y correctivos abiertos,
     // conservando todo el historial ejecutado o cobrado. La regla completa vive
     // en utils/bajaEdificioCascada.js. Todo en una transacción.
     if (estado === 0) {

@@ -2,8 +2,8 @@
  * SSoT de VISIBILIDAD por estado de EDIFICIO.
  *
  * Cuando un edificio se elimina (tbl_edificios.estado = 0), sus servicios,
- * proyectos y registros operativos (emergencias, correctivos, mantenimientos,
- * atención rápida) deben dejar de verse para TODOS los roles excepto el
+ * proyectos y registros operativos (emergencias, correctivos, mantenimientos)
+ * deben dejar de verse para TODOS los roles excepto el
  * Super Admin, que sigue viendo absolutamente todo.
  *
  * Ojo: este módulo NO da de baja nada, solo OCULTA. La baja en cascada la
@@ -50,11 +50,10 @@ function visibilidadPorJunctionWhere(user, relacion = 'ascensores') {
 
 /**
  * Fragmento Prisma para entidades con FK directa a un ascensor
- * (tbl_emergencias / tbl_correctivos: id_ascensor obligatorio;
- *  tbl_atenciones_rapidas: id_ascensor opcional).
+ * (tbl_emergencias / tbl_correctivos: id_ascensor obligatorio).
  * `fk` = nombre del campo escalar; `relacion` = nombre de la relación al ascensor.
  * `permitirSinAscensor` agrega la rama "sin ascensor" (`{ fk: null }`): SOLO debe
- * activarse cuando el FK es OPCIONAL (atención rápida). En tablas con FK
+ * activarse cuando el FK es OPCIONAL. En tablas con FK
  * obligatorio (emergencias/correctivos) filtrar `{ id_ascensor: null }` rompe
  * Prisma ("Argument `id_ascensor` must not be null"), así que por defecto se omite.
  * Devuelve `{}` para super_admin (sin restricción) o cuando no hay usuario.

@@ -296,7 +296,7 @@ const eliminar = async (req, res) => {
 
 /**
  * Catálogo mínimo de usuarios ACTIVOS para poblar selectores de personas
- * (responsable de una atención rápida, vendedor de un lead, …).
+ * (vendedor de un lead, …).
  *
  * Existe aparte de `listar` porque ese endpoint es de gestión de usuarios y
  * está restringido a super_admin: admin y coordinador recibían 403 y los

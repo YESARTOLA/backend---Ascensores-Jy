@@ -608,7 +608,7 @@ const crear = async (req, res) => {
     // El tipo recibido es un SUBTIPO. Se carga con su padre para clasificarlo
     // (SSoT): el padre define si es Proyecto o Servicio (tipo_registro) y, si es
     // Servicio, el módulo operativo donde se replica (Emergencias / Correctivos /
-    // Mantenimientos / Atención Rápida).
+    // Mantenimientos; atención rápida no tiene módulo propio).
     const tipoServicio = await prisma.tbl_tipos_servicio.findUnique({
       where: { id: Number(d.id_tipo_servicio) },
       include: { padre: true }

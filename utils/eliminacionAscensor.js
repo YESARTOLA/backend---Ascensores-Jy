@@ -14,7 +14,7 @@
  *     cobrados quedan intactos para no descuadrar el cobro.
  *   - Planes de mantenimiento que se quedan sin ascensores → eliminados, con el
  *     cobro y las facturas del plan. Los que cubren otros ascensores siguen.
- *   - Emergencias, correctivos y atenciones rápidas del ascensor.
+ *   - Emergencias y correctivos del ascensor.
  *   - El ascensor: estado = 0, 'Inactivo' y `fecha_eliminacion`, que es lo que
  *     lo distingue de uno solo inactivo. Solo el Super Admin lo ve y lo reactiva.
  *
