@@ -3,6 +3,72 @@ const bcrypt = require('bcrypt');
 const { registrarAuditoria } = require('../utils/auditoria');
 const { paginar, nulosAlFinal } = require('../utils/paginacion');
 const { ROLES_CON_ALCANCE, ROLES_CON_ALCANCE_EDIFICIOS } = require('../utils/alcanceUsuario');
+const { olvidarUsuarioActivo } = require('../utils/usuarioActivo');
+const { motivoNoEliminarUsuario, marcarUsuarioEliminado, cerrarEliminacionUsuario } = require('../utils/eliminacionUsuario');
+
+// ---------------------------------------------------------------------------
+// ELIMINACIÓN LÓGICA (solo Super Admin)
+// Un usuario eliminado conserva su fila: todo lo que registró sigue apuntando a
+// él y los reportes, el historial y la auditoría siguen mostrando su nombre
+// (esas consultas resuelven usuarios por id, sin filtrar estado). Queda con
+// estado = 0 + fecha_eliminacion: el login y el middleware del token le niegan
+// el acceso, los selectores de personas ya piden estado = 1, y la gestión de
+// usuarios lo oculta. No se puede editar, reactivar ni volver a eliminar.
+// ---------------------------------------------------------------------------
+const NO_ELIMINADO = { fecha_eliminacion: null };
+
+// Correo con que queda un usuario eliminado al liberar el suyo: único (lleva su
+// id) y dentro de los 150 caracteres de la columna.
+function correoLiberado(u) {
+  const sufijo = `#eliminado-${u.id}`;
+  return `${u.correo.slice(0, 150 - sufijo.length)}${sufijo}`;
+}
+
+/**
+ * Un usuario eliminado no se ve en ninguna pantalla, pero su correo y su
+ * técnico vinculado siguen siendo únicos en la tabla. Si el Super Admin crea o
+ * edita un usuario con alguno de ellos, se le quitan al eliminado (el correo
+ * recibe un sufijo; el técnico se desvincula) para no chocar con un registro
+ * que no puede ver. Sus registros no cambian: apuntan a su id.
+ *
+ * Antes se valida que ningún usuario VISIBLE los tenga: eso sí es un conflicto
+ * real y se informa con un mensaje claro (antes acababa en un error 500).
+ *
+ * @returns {Promise<{error?: string, liberados: object[]}>}
+ */
+async function liberarDeEliminados(tx, { correo, idTecnico, excluirId = null }) {
+  const otro = excluirId ? { id: { not: excluirId } } : {};
+  if (correo) {
+    const choque = await tx.tbl_usuarios.findFirst({ where: { correo, ...NO_ELIMINADO, ...otro }, select: { id: true } });
+    if (choque) return { error: 'Correo ya registrado' };
+  }
+  if (idTecnico) {
+    const choque = await tx.tbl_usuarios.findFirst({ where: { id_tecnico: idTecnico, ...NO_ELIMINADO, ...otro }, select: { nombres: true } });
+    if (choque) return { error: `Ese técnico ya está vinculado al usuario ${choque.nombres}` };
+  }
+  const condiciones = [];
+  if (correo) condiciones.push({ correo });
+  if (idTecnico) condiciones.push({ id_tecnico: idTecnico });
+  if (condiciones.length === 0) return { liberados: [] };
+  const eliminados = await tx.tbl_usuarios.findMany({
+    where: { fecha_eliminacion: { not: null }, OR: condiciones, ...otro },
+    select: { id: true, correo: true, id_tecnico: true }
+  });
+  const liberados = [];
+  for (const u of eliminados) {
+    const data = {};
+    if (correo && u.correo === correo) data.correo = correoLiberado(u);
+    if (idTecnico && u.id_tecnico === idTecnico) data.id_tecnico = null;
+    await tx.tbl_usuarios.update({ where: { id: u.id }, data });
+    liberados.push({ id: u.id, anterior: { correo: u.correo, id_tecnico: u.id_tecnico }, nuevo: data });
+  }
+  return { liberados };
+}
+
+const auditarLiberados = (req, liberados) => Promise.all(liberados.map(l => registrarAuditoria({
+  id_usuario: req.user.id, entidad: 'tbl_usuarios', id_entidad: l.id,
+  accion: 'RELEASE_DELETED_DATA', valor_anterior: l.anterior, valor_nuevo: l.nuevo, ip: req.ip
+})));
 
 /**
  * Resuelve los flags de ámbito a guardar:
@@ -62,7 +128,8 @@ const ORDENES_USUARIOS = {
 const listar = async (req, res) => {
   try {
     const { q } = req.query;
-    const where = {};
+    // Los eliminados no se listan (ver NO_ELIMINADO).
+    const where = { ...NO_ELIMINADO };
     if (q) where.OR = [
       { nombres: { contains: q, mode: 'insensitive' } },
       { correo: { contains: q, mode: 'insensitive' } }
@@ -90,26 +157,35 @@ const crear = async (req, res) => {
     if (!d.nombres || !d.correo || !d.contrasena || !d.id_rol) {
       return res.status(400).json({ error: 'Faltan campos obligatorios' });
     }
-    const exists = await prisma.tbl_usuarios.findUnique({ where: { correo: d.correo } });
-    if (exists) return res.status(400).json({ error: 'Correo ya registrado' });
     const acceso = await resolverAccesoAmbito(d.id_rol, d);
     if (acceso.error) return res.status(400).json({ error: acceso.error });
+    const idTecnico = d.id_tecnico ? Number(d.id_tecnico) : null;
     const hash = await bcrypt.hash(d.contrasena, 10);
-    const u = await prisma.tbl_usuarios.create({
-      data: {
-        nombres: d.nombres,
-        correo: d.correo,
-        contrasena: hash,
-        id_rol: Number(d.id_rol),
-        id_tecnico: d.id_tecnico ? Number(d.id_tecnico) : null,
-        telefono: d.telefono || null,
-        acceso_servicios: acceso.acceso_servicios,
-        acceso_proyectos: acceso.acceso_proyectos,
-        acceso_edificios: acceso.acceso_edificios,
-        acceso_obras: acceso.acceso_obras,
-        user_id_registration: req.user.id
-      }
+    // El correo o el técnico pueden estar en manos de un usuario ELIMINADO: se
+    // le quitan en la misma transacción (liberarDeEliminados).
+    const r = await prisma.$transaction(async (tx) => {
+      const lib = await liberarDeEliminados(tx, { correo: d.correo, idTecnico });
+      if (lib.error) return lib;
+      const u = await tx.tbl_usuarios.create({
+        data: {
+          nombres: d.nombres,
+          correo: d.correo,
+          contrasena: hash,
+          id_rol: Number(d.id_rol),
+          id_tecnico: idTecnico,
+          telefono: d.telefono || null,
+          acceso_servicios: acceso.acceso_servicios,
+          acceso_proyectos: acceso.acceso_proyectos,
+          acceso_edificios: acceso.acceso_edificios,
+          acceso_obras: acceso.acceso_obras,
+          user_id_registration: req.user.id
+        }
+      });
+      return { u, liberados: lib.liberados };
     });
+    if (r.error) return res.status(400).json({ error: r.error });
+    const { u } = r;
+    await auditarLiberados(req, r.liberados);
     await registrarAuditoria({ id_usuario: req.user.id, entidad: 'tbl_usuarios', id_entidad: u.id, accion: 'CREATE', valor_nuevo: { ...u, contrasena: '***' }, ip: req.ip });
     res.status(201).json({ data: { ...u, contrasena: undefined } });
   } catch (err) {
@@ -123,7 +199,7 @@ const actualizar = async (req, res) => {
     const id = Number(req.params.id);
     const d = req.body;
     const previo = await prisma.tbl_usuarios.findUnique({ where: { id } });
-    if (!previo) return res.status(404).json({ error: 'No encontrado' });
+    if (!previo || previo.fecha_eliminacion) return res.status(404).json({ error: 'No encontrado' });
     const idRolFinal = d.id_rol ? Number(d.id_rol) : previo.id_rol;
     const acceso = await resolverAccesoAmbito(idRolFinal, d, previo);
     if (acceso.error) return res.status(400).json({ error: acceso.error });
@@ -142,7 +218,19 @@ const actualizar = async (req, res) => {
     };
     const cambiaContrasena = !!d.contrasena;
     if (cambiaContrasena) data.contrasena = await bcrypt.hash(d.contrasena, 10);
-    const u = await prisma.tbl_usuarios.update({ where: { id }, data });
+    // Solo se revisan el correo y el técnico que CAMBIAN: los que ya tenía son
+    // suyos.
+    const correoNuevo = data.correo !== previo.correo ? data.correo : null;
+    const tecnicoNuevo = data.id_tecnico && data.id_tecnico !== previo.id_tecnico ? data.id_tecnico : null;
+    const r = await prisma.$transaction(async (tx) => {
+      const lib = await liberarDeEliminados(tx, { correo: correoNuevo, idTecnico: tecnicoNuevo, excluirId: id });
+      if (lib.error) return lib;
+      const u = await tx.tbl_usuarios.update({ where: { id }, data });
+      return { u, liberados: lib.liberados };
+    });
+    if (r.error) return res.status(400).json({ error: r.error });
+    const { u } = r;
+    await auditarLiberados(req, r.liberados);
     await registrarAuditoria({
       id_usuario: req.user.id, entidad: 'tbl_usuarios', id_entidad: id,
       accion: cambiaContrasena ? 'UPDATE_WITH_PASSWORD' : 'UPDATE',
@@ -162,11 +250,14 @@ const cambiarEstado = async (req, res) => {
     const id = Number(req.params.id);
     const { estado } = req.body;
     const previo = await prisma.tbl_usuarios.findUnique({ where: { id } });
-    if (!previo) return res.status(404).json({ error: 'Usuario no encontrado' });
+    // Un eliminado no se reactiva por aquí: dejaría un usuario con acceso que
+    // la gestión de usuarios no muestra.
+    if (!previo || previo.fecha_eliminacion) return res.status(404).json({ error: 'Usuario no encontrado' });
     const u = await prisma.tbl_usuarios.update({
       where: { id },
       data: { estado: Number(estado), user_id_modification: req.user.id, date_time_modification: new Date() }
     });
+    olvidarUsuarioActivo(id);
     await registrarAuditoria({
       id_usuario: req.user.id, entidad: 'tbl_usuarios', id_entidad: id,
       accion: 'STATUS_CHANGE', valor_anterior: { estado: previo.estado }, valor_nuevo: { estado: Number(estado) }, ip: req.ip
@@ -175,6 +266,31 @@ const cambiarEstado = async (req, res) => {
   } catch (err) {
     console.error(err);
     res.status(500).json({ error: 'Error al cambiar estado' });
+  }
+};
+
+/**
+ * DELETE /usuarios/:id — eliminación LÓGICA, solo Super Admin (ver
+ * NO_ELIMINADO). No toca nada más que la fila del usuario: sus servicios,
+ * cobros, leads, recordatorios, auditoría, etc. quedan intactos y siguen
+ * mostrando su nombre. Su sesión abierta se corta en la siguiente petición
+ * (utils/usuarioActivo.js). Regla compartida con la eliminación de un técnico
+ * en utils/eliminacionUsuario.js. Su técnico vinculado NO se elimina.
+ */
+const eliminar = async (req, res) => {
+  try {
+    const id = Number(req.params.id);
+    if (!id) return res.status(400).json({ error: 'Usuario no válido' });
+    const previo = await prisma.tbl_usuarios.findUnique({ where: { id } });
+    const motivo = motivoNoEliminarUsuario(previo, req.user.id);
+    if (motivo) return res.status(motivo.status).json({ error: motivo.error });
+    const ahora = new Date();
+    await marcarUsuarioEliminado(prisma, id, req.user.id, ahora);
+    await cerrarEliminacionUsuario(previo, req, ahora);
+    res.json({ mensaje: 'Usuario eliminado' });
+  } catch (err) {
+    console.error('[usuarios.eliminar]', err);
+    res.status(500).json({ error: 'Error al eliminar usuario' });
   }
 };
 
@@ -225,4 +341,4 @@ const permisos = async (_req, res) => {
   }
 };
 
-module.exports = { listar, catalogo, crear, actualizar, cambiarEstado, roles, permisos };
+module.exports = { listar, catalogo, crear, actualizar, cambiarEstado, eliminar, roles, permisos };

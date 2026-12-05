@@ -1,3 +1,4 @@
+const { Prisma } = require('@prisma/client');
 const prisma = require('../config/prisma');
 const { registrarAuditoria } = require('../utils/auditoria');
 const { paginar, nulosAlFinal } = require('../utils/paginacion');
@@ -15,13 +16,18 @@ const { clasificarTipoServicio } = require('../utils/clasificacionServicio');
 const { estaServicioFinalizado, ESTADO_SERVICIO_CANCELADO } = require('../utils/estadoServicio');
 const configuracion = require('../utils/configuracion');
 const { resolverIdEmpresaEmisora } = require('../utils/empresaEmisora');
+const { normalizarSeleccionCuentas } = require('../utils/cuentasEmpresa');
 const { normalizarMoneda } = require('../utils/catalogosBancarios');
 const { ESTADO_FACTURACION_SIN } = require('../utils/estadoFactura');
 const { ESTADO_LEAD_COTIZADO, ESTADO_LEAD_INGRESADO, ESTADO_LEAD_DESCARTADO } = require('../utils/estadoLead');
+const { registrarCambioEstadoLead, registrarConversionLead } = require('../utils/auditoriaLead');
 const { bajaArchivoEnTx, purgarObjetosWasabi, bajaServicioCascadaEnTx, liberarTecnicos } = require('../utils/reversionEliminacion');
 const { tiposRegistroPermitidos, puedeVerTipoRegistro } = require('../utils/alcanceUsuario');
 const { mapaUsuariosPorId } = require('../utils/resolverUsuarios');
 const { puedeVerFinanzasReq, cotizacionSinFinanzas } = require('../utils/visibilidadFinanzas');
+const {
+  esTipoDocumentoCuota, etiquetaDocumentoCuota, admiteDocumentosCuota, numerosCuotaDeCotizacion
+} = require('../utils/documentosCuotaCotizacion');
 
 // Categoría funcional (del tipo padre) que corresponde a cada ámbito. Se usa para
 // acotar las cotizaciones que ve un usuario de área (servicios / proyectos).
@@ -443,7 +449,10 @@ const obtener = async (req, res) => {
           where: { estado: 1 },
           orderBy: { orden: 'asc' },
           include: { archivo: true }
-        }
+        },
+        // Documentación por cuota (Proyectos). La vista sin finanzas la omite:
+        // cotizacionSinFinanzas es lista blanca.
+        cuotas_documentos: INCLUDE_DOCUMENTOS_CUOTA
       }
     });
     if (!cotizacion) return res.status(404).json({ error: 'Cotización no encontrada' });
@@ -468,19 +477,14 @@ const obtener = async (req, res) => {
   }
 };
 
-// Valida la selección de cuentas bancarias para el PDF: devuelve el array de
-// ids ACTIVOS recibido (preservando el orden, sin duplicados). Si el payload no
-// es un array, devuelve null = "sin selección explícita" (el PDF mostrará todas
-// las cuentas activas, como antes de esta feature).
-async function normalizarCuentasPdf(payload) {
-  if (!Array.isArray(payload)) return null;
-  const ids = [...new Set(payload.map(Number).filter(n => Number.isInteger(n) && n > 0))];
-  if (ids.length === 0) return [];
-  const activas = await prisma.tbl_cuentas_bancarias.findMany({
-    where: { id: { in: ids }, estado: 1 }, select: { id: true }
-  });
-  const validos = new Set(activas.map(c => c.id));
-  return ids.filter(id => validos.has(id));
+// Valida la selección de cuentas bancarias para el PDF: solo cuentas activas
+// vinculadas a la empresa emisora de la versión (las de otras empresas se
+// descartan), sin duplicados y en el orden recibido. Si el payload no es un
+// array, devuelve NULL de base de datos = "sin selección explícita" (el PDF
+// mostrará todas las cuentas de la empresa). Regla en utils/cuentasEmpresa.js.
+async function normalizarCuentasPdf(payload, idEmpresa) {
+  const seleccion = await normalizarSeleccionCuentas(payload, idEmpresa);
+  return seleccion === null ? Prisma.DbNull : seleccion;
 }
 
 /**
@@ -759,10 +763,11 @@ const crear = async (req, res) => {
     // Precio final con IGV adentro. Sin IGV no hay nada que desglosar.
     const igvIncluido = !sinIgv && Boolean(d.igv_incluido);
     const totales = calcularTotalesVersion(items, igvTasa, sinIgv, igvIncluido);
-    const cuentasPdf = await normalizarCuentasPdf(d.cuentas_pdf);
     // Razón social / RUC con que se emite (sin elegir → la predeterminada).
     const empresaEmisora = await resolverIdEmpresaEmisora(d.id_empresa_emisora);
     if (empresaEmisora.error) return res.status(400).json({ error: empresaEmisora.error });
+    // Solo cuentas de esa empresa.
+    const cuentasPdf = await normalizarCuentasPdf(d.cuentas_pdf, empresaEmisora.id);
 
     const tieneCuotas = Boolean(d.tiene_cuotas);
     let planCuotas = null;
@@ -910,10 +915,23 @@ const crear = async (req, res) => {
       // Si la cotización nace de un lead, marcarlo como 'Cotizado' (salvo que ya
       // esté 'Ingresado', para no degradar un lead ya convertido en servicio).
       if (cot.id_lead) {
-        await tx.tbl_leads.updateMany({
+        const leadPrevio = await tx.tbl_leads.findUnique({
+          where: { id: cot.id_lead }, select: { estado_lead: true }
+        });
+        const marcado = await tx.tbl_leads.updateMany({
           where: { id: cot.id_lead, estado_lead: { not: ESTADO_LEAD_INGRESADO } },
           data: { estado_lead: ESTADO_LEAD_COTIZADO, user_id_modification: req.user.id, date_time_modification: new Date() }
         });
+        // Historial del lead (utils/auditoriaLead.js): solo si el estado cambió.
+        if (marcado.count > 0) {
+          await registrarCambioEstadoLead(tx, {
+            idLead: cot.id_lead, idUsuario: req.user.id, rolCodigo: req.user.rol_codigo,
+            previo: leadPrevio,
+            nuevo: { estado_lead: ESTADO_LEAD_COTIZADO },
+            detalle: `Al crear la cotización ${cot.codigo}`,
+            ip: req.ip
+          });
+        }
       }
 
       return cot;
@@ -1059,10 +1077,6 @@ const actualizarVersion = async (req, res) => {
     // Total efectivo después de la actualización (recalculado o el vigente).
     const totalNuevo = totalesNuevos ? totalesNuevos.monto_total : Number(version.monto_total);
 
-    let nuevasCuentasPdf;
-    const enviaCuentas = Object.prototype.hasOwnProperty.call(d, 'cuentas_pdf');
-    if (enviaCuentas) nuevasCuentasPdf = await normalizarCuentasPdf(d.cuentas_pdf);
-
     // Empresa emisora: solo se valida si cambia (la vigente puede haberse
     // eliminado después y aun así la versión la conserva).
     let nuevaEmpresaEmisora;
@@ -1073,6 +1087,15 @@ const actualizarVersion = async (req, res) => {
       if (r.error) return res.status(400).json({ error: r.error });
       nuevaEmpresaEmisora = r.id;
     }
+
+    // Cuentas del PDF: solo las de la empresa emisora resultante. Si cambia la
+    // empresa sin mandar selección, la anterior ya no aplica: pasan a ser todas
+    // las cuentas de la nueva empresa (sin selección explícita).
+    let nuevasCuentasPdf;
+    const enviaCuentas = Object.prototype.hasOwnProperty.call(d, 'cuentas_pdf');
+    const empresaResultante = cambiaEmpresa ? nuevaEmpresaEmisora : version.id_empresa_emisora;
+    if (enviaCuentas) nuevasCuentasPdf = await normalizarCuentasPdf(d.cuentas_pdf, empresaResultante);
+    else if (cambiaEmpresa) nuevasCuentasPdf = Prisma.DbNull;
 
     // Moneda (soles / dólares): solo se toca si el cliente la envía. No se
     // convierten importes: los precios quedan expresados en la moneda elegida.
@@ -1141,7 +1164,7 @@ const actualizarVersion = async (req, res) => {
         saldo_variable: nuevoSaldoVariable,
         sin_igv: nuevoSinIgv,
         igv_incluido: nuevoIgvIncluido,
-        ...(enviaCuentas ? { cuentas_pdf: nuevasCuentasPdf } : {}),
+        ...(nuevasCuentasPdf !== undefined ? { cuentas_pdf: nuevasCuentasPdf } : {}),
         ...(cambiaEmpresa ? { id_empresa_emisora: nuevaEmpresaEmisora } : {}),
         user_id_modification: req.user.id,
         date_time_modification: new Date()
@@ -1667,7 +1690,10 @@ const aprobar = async (req, res) => {
     // las cuentas a utilizar en ese momento, precargadas desde lo ya guardado).
     // Si no se envía el campo, se conserva la selección guardada de la versión.
     const enviaCuentasApro = Object.prototype.hasOwnProperty.call(d, 'cuentas_pdf');
-    const cuentasPdfAprob = enviaCuentasApro ? await normalizarCuentasPdf(d.cuentas_pdf) : undefined;
+    // Solo cuentas de la empresa emisora de la versión.
+    const cuentasPdfAprob = enviaCuentasApro
+      ? await normalizarCuentasPdf(d.cuentas_pdf, version.id_empresa_emisora)
+      : undefined;
 
     // Foto obligatoria por ítem AL APROBAR. En la creación de la cotización la
     // foto es opcional (salvo correctivo), pero al pasar a servicio/proyecto cada
@@ -2093,6 +2119,9 @@ const aprobar = async (req, res) => {
       //    motivo_descarte: si el lead fue descartado tras cotizarse, la
       //    aprobación lo reactiva y el motivo deja de aplicar.
       if (cot.id_lead) {
+        const leadPrevio = await tx.tbl_leads.findUnique({
+          where: { id: cot.id_lead }, select: { estado_lead: true, motivo_descarte: true }
+        });
         await tx.tbl_leads.update({
           where: { id: cot.id_lead },
           data: {
@@ -2102,6 +2131,14 @@ const aprobar = async (req, res) => {
             user_id_modification: req.user.id,
             date_time_modification: new Date()
           }
+        });
+        // Historial del lead (utils/auditoriaLead.js).
+        await registrarConversionLead(tx, {
+          idLead: cot.id_lead, idUsuario: req.user.id, rolCodigo: req.user.rol_codigo,
+          previo: leadPrevio, servicio,
+          cliente: cot.cliente?.nombre || null,
+          detalle: `Al aprobar la cotización ${cot.codigo}`,
+          ip: req.ip
         });
       }
 
@@ -2335,6 +2372,178 @@ const eliminarArchivo = async (req, res) => {
   }
 };
 
+// ===================================================================
+// Documentación por cuota (solo cotizaciones de Proyectos): factura,
+// constancia de pago, detracción y un documento adicional por cuota, un
+// archivo por tipo. Vive SOLO en la cotización: no se copia al proyecto al
+// aprobar ni aparece en Cobros. Regla en utils/documentosCuotaCotizacion.js.
+// ===================================================================
+
+const INCLUDE_DOCUMENTOS_CUOTA = {
+  where: { estado: 1 },
+  orderBy: [{ numero_cuota: 'asc' }, { id: 'asc' }],
+  include: { archivo: true }
+};
+
+function listarDocumentosCuota(idCotizacion, tx = prisma) {
+  return tx.tbl_cotizaciones_cuotas_documentos.findMany({
+    ...INCLUDE_DOCUMENTOS_CUOTA,
+    where: { ...INCLUDE_DOCUMENTOS_CUOTA.where, id_cotizacion: idCotizacion }
+  });
+}
+
+// Validación común de adjuntar / quitar. Con `exigirCuota`, la cuota tiene que
+// existir en el plan de alguna versión; quitar no lo exige, para poder limpiar
+// el documento de una cuota que ya no figura en ningún plan.
+async function resolverCuotaDocumento(req, { exigirCuota }) {
+  const idCotizacion = Number(req.params.id);
+  const numero = Number(req.params.numero);
+  const tipo = String(req.params.tipo || '');
+  if (!esTipoDocumentoCuota(tipo)) return { status: 400, error: 'Tipo de documento no válido' };
+  if (!Number.isInteger(numero) || numero <= 0) return { status: 400, error: 'Número de cuota no válido' };
+  const cot = await prisma.tbl_cotizaciones.findUnique({
+    where: { id: idCotizacion },
+    select: {
+      id: true,
+      estado_global: true,
+      tipo_servicio: { select: { categoria_funcional: true } },
+      versiones: { where: { estado: 1 }, select: { plan_cuotas: true } }
+    }
+  });
+  if (!cot) return { status: 404, error: 'Cotización no encontrada' };
+  if (!admiteDocumentosCuota(cot)) {
+    return { status: 400, error: 'Solo las cotizaciones de Proyectos llevan documentación por cuota.' };
+  }
+  if (cot.estado_global === ESTADO_GLOBAL.ANULADO) {
+    return { status: 400, error: 'La cotización está anulada y no admite cambios.' };
+  }
+  if (exigirCuota && !numerosCuotaDeCotizacion(cot.versiones).has(numero)) {
+    return { status: 400, error: `La cotización no tiene la cuota ${numero}.` };
+  }
+  return { cot, numero, tipo };
+}
+
+// Bloquea la fila de la cotización hasta el commit: dos cambios simultáneos
+// sobre la misma casilla no dejan dos documentos vigentes del mismo tipo.
+async function bloquearCotizacionEnTx(tx, idCotizacion) {
+  await tx.$queryRaw`SELECT id FROM "tbl_cotizaciones" WHERE id = ${idCotizacion} FOR UPDATE`;
+}
+
+// PUT /:id/cuotas/:numero/documentos/:tipo  { id_archivo }
+// Adjunta el documento de ese tipo a la cuota; si ya había uno, lo reemplaza
+// (el anterior se da de baja junto con su archivo).
+const adjuntarDocumentoCuota = async (req, res) => {
+  try {
+    if (!puedeEditar(req)) return res.status(403).json({ error: 'No autorizado' });
+    const r = await resolverCuotaDocumento(req, { exigirCuota: true });
+    if (r.error) return res.status(r.status).json({ error: r.error });
+    const { cot, numero, tipo } = r;
+
+    const idArchivo = Number(req.body?.id_archivo);
+    if (!Number.isInteger(idArchivo) || idArchivo <= 0) {
+      return res.status(400).json({ error: 'id_archivo inválido' });
+    }
+    const arch = await prisma.tbl_archivos.findFirst({ where: { id: idArchivo, estado: 1 } });
+    if (!arch) return res.status(404).json({ error: 'Archivo no encontrado' });
+
+    const wasabiKeys = [];
+    let anterior = null;
+    const documentos = await prisma.$transaction(async (tx) => {
+      await bloquearCotizacionEnTx(tx, cot.id);
+      anterior = await tx.tbl_cotizaciones_cuotas_documentos.findFirst({
+        where: { id_cotizacion: cot.id, numero_cuota: numero, tipo, estado: 1 },
+        include: { archivo: { select: { nombre_original: true } } }
+      });
+      if (anterior?.id_archivo === idArchivo) return listarDocumentosCuota(cot.id, tx);
+      if (anterior) {
+        await tx.tbl_cotizaciones_cuotas_documentos.update({
+          where: { id: anterior.id },
+          data: { estado: 0, user_id_modification: req.user.id, date_time_modification: new Date() }
+        });
+        const key = await bajaArchivoEnTx(tx, anterior.id_archivo, req.user.id);
+        if (key) wasabiKeys.push(key);
+      }
+      await tx.tbl_cotizaciones_cuotas_documentos.create({
+        data: {
+          id_cotizacion: cot.id,
+          numero_cuota: numero,
+          tipo,
+          id_archivo: idArchivo,
+          user_id_registration: req.user.id
+        }
+      });
+      return listarDocumentosCuota(cot.id, tx);
+    });
+    await purgarObjetosWasabi(wasabiKeys);
+
+    if (anterior?.id_archivo !== idArchivo) {
+      const etiqueta = etiquetaDocumentoCuota(tipo);
+      await registrarAuditoria({
+        id_usuario: req.user.id, entidad: 'tbl_cotizaciones', id_entidad: cot.id,
+        accion: anterior ? 'CUOTA_DOC_REPLACE' : 'CUOTA_DOC_CREATE',
+        valor_anterior: anterior
+          ? { numero_cuota: numero, tipo, id_archivo: anterior.id_archivo, archivo: anterior.archivo?.nombre_original || null }
+          : null,
+        valor_nuevo: {
+          numero_cuota: numero, tipo, id_archivo: idArchivo, archivo: arch.nombre_original,
+          detalle: `Cuota ${numero} · ${etiqueta} · ${arch.nombre_original}`
+        },
+        ip: req.ip
+      });
+    }
+    res.json({ data: documentos });
+  } catch (err) {
+    console.error('[cotizaciones.adjuntarDocumentoCuota]', err);
+    res.status(500).json({ error: 'Error al adjuntar el documento de la cuota' });
+  }
+};
+
+// DELETE /:id/cuotas/:numero/documentos/:tipo
+const quitarDocumentoCuota = async (req, res) => {
+  try {
+    if (!puedeEditar(req)) return res.status(403).json({ error: 'No autorizado' });
+    const r = await resolverCuotaDocumento(req, { exigirCuota: false });
+    if (r.error) return res.status(r.status).json({ error: r.error });
+    const { cot, numero, tipo } = r;
+
+    const wasabiKeys = [];
+    let quitado = null;
+    const documentos = await prisma.$transaction(async (tx) => {
+      await bloquearCotizacionEnTx(tx, cot.id);
+      quitado = await tx.tbl_cotizaciones_cuotas_documentos.findFirst({
+        where: { id_cotizacion: cot.id, numero_cuota: numero, tipo, estado: 1 },
+        include: { archivo: { select: { nombre_original: true } } }
+      });
+      if (!quitado) return null;
+      await tx.tbl_cotizaciones_cuotas_documentos.update({
+        where: { id: quitado.id },
+        data: { estado: 0, user_id_modification: req.user.id, date_time_modification: new Date() }
+      });
+      const key = await bajaArchivoEnTx(tx, quitado.id_archivo, req.user.id);
+      if (key) wasabiKeys.push(key);
+      return listarDocumentosCuota(cot.id, tx);
+    });
+    if (!quitado) return res.status(404).json({ error: 'La cuota no tiene ese documento' });
+    await purgarObjetosWasabi(wasabiKeys);
+
+    const nombre = quitado.archivo?.nombre_original || null;
+    await registrarAuditoria({
+      id_usuario: req.user.id, entidad: 'tbl_cotizaciones', id_entidad: cot.id,
+      accion: 'CUOTA_DOC_DELETE',
+      valor_anterior: { numero_cuota: numero, tipo, id_archivo: quitado.id_archivo, archivo: nombre },
+      valor_nuevo: {
+        numero_cuota: numero, tipo,
+        detalle: `Cuota ${numero} · ${etiquetaDocumentoCuota(tipo)}${nombre ? ` · ${nombre}` : ''}`
+      },
+      ip: req.ip
+    });
+    res.json({ data: documentos });
+  } catch (err) {
+    console.error('[cotizaciones.quitarDocumentoCuota]', err);
+    res.status(500).json({ error: 'Error al quitar el documento de la cuota' });
+  }
+};
+
 
 // ===================================================================
 // [MERGE] Endpoints exportar/historial traídos del repo remoto
@@ -2473,7 +2682,9 @@ const historial = async (req, res) => {
         ? (numeroVersionPorId[e.id_entidad] ?? null)
         : (e.valor_nuevo?.version ?? e.valor_nuevo?.numero_version ?? null),
       // Motivo asociado (rechazo / cambio / reapertura) cuando exista.
-      motivo: e.valor_nuevo?.motivo ?? e.valor_nuevo?.motivo_cambio ?? null
+      motivo: e.valor_nuevo?.motivo ?? e.valor_nuevo?.motivo_cambio ?? null,
+      // Qué se tocó, en palabras (documentos por cuota: «Cuota 2 · Factura · F001-12.pdf»).
+      detalle: e.valor_nuevo?.detalle ?? null
     }));
 
     res.json({ data });
@@ -2517,6 +2728,8 @@ module.exports = {
   generarPdf,
   agregarArchivo,
   eliminarArchivo,
+  adjuntarDocumentoCuota,
+  quitarDocumentoCuota,
   sincronizarEstadoGlobal,
   calcularEstadoGlobal,
   ESTADOS_VERSION,

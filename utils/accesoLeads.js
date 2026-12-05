@@ -25,11 +25,13 @@ const ROL_CENTRAL_VENTAS = 'central_ventas';
 // Roles con visión de TODA la cartera de leads.
 const ROLES_LEADS_GLOBALES = ['super_admin', 'admin', 'coordinador', ROL_CENTRAL_VENTAS];
 
-// Alta de leads: la Central de ventas, el superadministrador y la Vendedora.
-// La Vendedora registra los prospectos que consigue ella misma; el lead queda
-// asignado a su usuario (lo fuerza `leadsController.crear`, no la UI), porque
-// solo ve los suyos y con cualquier otra asignación lo perdería de vista.
-const ROLES_ALTA_LEAD = ['super_admin', ROL_CENTRAL_VENTAS, ROL_VENDEDORA];
+// Alta de leads: la Central de ventas, el superadministrador, el Administrador,
+// el Coordinador y la Vendedora. La Vendedora registra los prospectos que
+// consigue ella misma; el lead queda asignado a su usuario (lo fuerza
+// `leadsController.crear`, no la UI), porque solo ve los suyos y con cualquier
+// otra asignación lo perdería de vista. El resto ve toda la cartera y elige
+// libremente a quién asignarlo.
+const ROLES_ALTA_LEAD = ['super_admin', 'admin', 'coordinador', ROL_CENTRAL_VENTAS, ROL_VENDEDORA];
 
 // Lectura de la lista y del detalle (la Vendedora, acotada a los suyos).
 const ROLES_LECTURA_LEAD = [...ROLES_LEADS_GLOBALES, ROL_VENDEDORA];
@@ -56,6 +58,11 @@ const ROLES_CONVERSION_LEAD = ['super_admin', 'admin', ROL_VENDEDORA];
 // dado de alta con esos roles y no con el rol `vendedora`.
 const ROLES_ASIGNABLES_LEAD = [...ROLES_CONVERSION_LEAD];
 
+// Historial (auditoría) de cada lead: quién lo registró, editó, cambió de
+// estado, cotizó, convirtió o le cargó documentos, con fecha y hora. Lo
+// consultan los roles con visión de toda la cartera (utils/auditoriaLead.js).
+const ROLES_HISTORIAL_LEAD = [...ROLES_LEADS_GLOBALES];
+
 /** ¿Este usuario solo puede ver los leads que tiene asignados? */
 const soloSusLeads = (user) => user?.rol_codigo === ROL_VENDEDORA;
 
@@ -76,6 +83,7 @@ module.exports = {
   ROLES_GESTION_LEAD,
   ROLES_CONVERSION_LEAD,
   ROLES_ASIGNABLES_LEAD,
+  ROLES_HISTORIAL_LEAD,
   soloSusLeads,
   leadAlcanceWhere,
   puedeVerLead

@@ -84,6 +84,10 @@ const { validarAscensores, repartirParejo } = require('../utils/ascensoresMonto'
 const { datosSitioParaServicio, normalizarCuartoMaquinas } = require('../utils/datosSitioAscensor');
 const configuracion = require('../utils/configuracion');
 const { estadoPlazoCierre } = require('../utils/plazoCierre');
+const {
+  exigeOtAlCerrar, sujetoAPlazoCierre, motivoSinPermisoCierre,
+  observacionCierreFueraPlazo, registrarCierreFueraPlazo, constanciaCierreFueraPlazo
+} = require('../utils/cierreServicio');
 
 /**
  * Estado del plazo que tiene el técnico para cerrar el servicio, leyendo el
@@ -504,7 +508,7 @@ const obtener = async (req, res) => {
           }
         },
         emergencia: { select: { id: true, id_ascensor: true, motivo: true, nivel_urgencia: true, estado_emergencia: true, fecha_reporte: true } },
-        correctivo: { select: { id: true, id_ascensor: true, falla: true, nivel_urgencia: true, estado_correctivo: true, fecha_reporte: true } },
+        correctivo: { select: { id: true, estado: true, id_ascensor: true, falla: true, nivel_urgencia: true, estado_correctivo: true, fecha_reporte: true } },
         asignaciones: { where: { estado: 1 }, include: { tecnico: true } },
         dias: { where: { estado: 1 }, orderBy: { orden: 'asc' } },
         guias: { include: { archivo: true, tecnico: true } },
@@ -556,6 +560,10 @@ const obtener = async (req, res) => {
     // lo habilitó fuera de plazo). Lo consume el panel del técnico para explicar
     // el bloqueo y el detalle del servicio para ofrecer la habilitación.
     data.plazo_cierre = await plazoCierreDeServicio(servicio);
+    // Constancia de que se cerró con el plazo vencido (utils/cierreServicio.js).
+    data.cierre_fuera_plazo = estaServicioFinalizado(servicio.estado_servicio)
+      ? await constanciaCierreFueraPlazo(servicio.id)
+      : null;
     // Antecedentes del EQUIPO: si esto es un correctivo, qué otros correctivos
     // se le hicieron al mismo ascensor. El técnico llega a la máquina sabiendo
     // qué se le reportó y qué se hizo antes, que es lo que evita repetir un
@@ -1267,10 +1275,19 @@ const finalizarServicio = async (req, res) => {
         ascensores: { where: { estado: 1 } },
         // La grilla de días alimenta el cálculo del plazo de cierre: con días no
         // corridos el último día programado no es fecha_programada + duración.
-        dias: { where: { estado: 1 }, orderBy: { fecha: 'asc' } }
+        dias: { where: { estado: 1 }, orderBy: { fecha: 'asc' } },
+        // El coordinador solo cierra correctivos (utils/cierreServicio.js).
+        correctivo: { select: { id: true, estado: true } }
       }
     });
     if (!servicio) return res.status(404).json({ error: 'Servicio no encontrado' });
+    const motivoRol = motivoSinPermisoCierre(req.user, servicio);
+    if (motivoRol) return res.status(403).json({ error: motivoRol });
+    // El coordinador cierra sin estar asignado: rige su alcance (tipo de
+    // registro y edificios), el mismo con el que ve el detalle.
+    if (req.user.rol_codigo === 'coordinador' && !await servicioAccesible(req.user, id)) {
+      return res.status(404).json({ error: 'Servicio no encontrado' });
+    }
     // Un servicio solo se finaliza UNA vez. Si ya lo cerró el técnico (o ya
     // avanzó a revisión / cobro / facturación) se corta aquí con 409 para que la
     // UI recargue y deje de ofrecer el botón. El chequeo definitivo, a prueba de
@@ -1303,8 +1320,9 @@ const finalizarServicio = async (req, res) => {
     // OT (Orden de Trabajo): obligatoria para técnicos al finalizar. Ya no se
     // adjunta aquí — se sube desde su propia sección del servicio, junto a la
     // guía de salida —, así que el cierre solo comprueba que esté cargada.
-    // Admin/SuperAdmin pueden cerrar sin ella (destraban el caso).
-    if (req.user.rol_codigo === 'tecnico' && (!servicio.numero_ot || !servicio.id_archivo_ot)) {
+    // Admin/SuperAdmin pueden cerrar sin ella (destraban el caso); el
+    // coordinador también la necesita (utils/cierreServicio.js).
+    if (exigeOtAlCerrar(req.user) && (!servicio.numero_ot || !servicio.id_archivo_ot)) {
       return res.status(400).json({
         error: 'Debe registrar la OT (número y documento) en la sección "Orden de trabajo" antes de finalizar',
         falta_ot: true
@@ -1318,16 +1336,15 @@ const finalizarServicio = async (req, res) => {
 
     // Plazo de cierre: el técnico dispone de SERVICIO_CIERRE_PLAZO_DIAS días
     // calendario desde el último día programado. Vencido el plazo, solo puede
-    // cerrar si el super administrador habilitó ESTE servicio. Admin y super
-    // admin cierran siempre (son quienes destraban el caso).
-    if (req.user.rol_codigo === 'tecnico') {
-      const plazo = await plazoCierreDeServicio(servicio);
-      if (!plazo.puede_cerrar_tecnico) {
-        return res.status(403).json({
-          error: `El plazo para registrar el cierre venció el ${plazo.fecha_limite} (${plazo.plazo_dias} día(s) desde la fecha programada). Solicita al super administrador que habilite el cierre de este servicio.`,
-          plazo_cierre: plazo
-        });
-      }
+    // cerrar si el super administrador habilitó ESTE servicio. Admin, super
+    // admin y el coordinador (en correctivos) cierran siempre; si el plazo
+    // venció queda constancia del cierre fuera de plazo (más abajo).
+    const plazo = await plazoCierreDeServicio(servicio);
+    if (sujetoAPlazoCierre(req.user) && !plazo.puede_cerrar_tecnico) {
+      return res.status(403).json({
+        error: `El plazo para registrar el cierre venció el ${plazo.fecha_limite} (${plazo.plazo_dias} día(s) desde la fecha programada). Solicita al super administrador que habilite el cierre de este servicio.`,
+        plazo_cierre: plazo
+      });
     }
 
     // Permiso: técnico responsable documental o admin
@@ -1354,9 +1371,15 @@ const finalizarServicio = async (req, res) => {
     // Estado final ÚNICO. Un cierre sin guía no es otro estado: la guía queda en
     // "Observada" y el detalle lo muestra con su distintivo, de modo que se
     // reconoce y se puede completar después sin duplicar estados de servicio.
+    // La observación del paso a finalizado deja constancia del cierre sin guía
+    // y/o fuera de plazo.
+    const observacionCierre = [
+      (sinGuia && finalizar_observado) ? 'Finalizado sin guía de salida (autorizado por admin)' : null,
+      observacionCierreFueraPlazo(plazo)
+    ].filter(Boolean).join(' · ') || null;
     const claim = await cambiarEstadoServicioSiEstaEn(
       id, [ESTADO_SERVICIO_EN_CURSO], ESTADO_SERVICIO_FINALIZADO, req.user.id,
-      (sinGuia && finalizar_observado) ? 'Finalizado sin guía de salida (autorizado por admin)' : null
+      observacionCierre
     );
     if (!claim) {
       const actual = await prisma.tbl_servicios_proyectos.findUnique({
@@ -1367,6 +1390,9 @@ const finalizarServicio = async (req, res) => {
         estado: actual?.estado_servicio
       });
     }
+
+    // Constancia del cierre fuera de plazo (quién, con qué rol, cuánto atraso).
+    await registrarCierreFueraPlazo({ servicio, plazo, user: req.user, ip: req.ip });
 
     // Crear guía si llegó id_archivo o se está marcando observado
     if (id_archivo_guia || codigo_guia || (sinGuia && finalizar_observado)) {

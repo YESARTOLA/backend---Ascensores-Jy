@@ -2,6 +2,9 @@ const prisma = require('../config/prisma');
 const { registrarAuditoria } = require('../utils/auditoria');
 const { paginar } = require('../utils/paginacion');
 const { idTecnicoFiltro } = require('../utils/visibilidadCalendario');
+const { motivoNoEliminarUsuario, marcarUsuarioEliminado, cerrarEliminacionUsuario } = require('../utils/eliminacionUsuario');
+const { ESTADO_SERVICIO_PENDIENTE, ESTADO_SERVICIO_ASIGNADO, ESTADO_SERVICIO_EN_CURSO } = require('../utils/estadoServicio');
+const { ESTADO_PLAN_ACTIVO } = require('../utils/estadoPlanMantenimiento');
 
 /**
  * El TÉCNICO solo se ve a sí mismo en este módulo.
@@ -35,21 +38,52 @@ const ORDENES_TECNICOS = {
   telefono: textoOpcional('telefono'),
   documento: textoOpcional('documento'),
   especialidades: textoOpcional('especialidades'),
-  estado: dir => ({ estado_operativo: dir })
+  estado: dir => ({ estado_operativo: dir }),
+  // "Usuario vinculado": por su nombre; sin usuario (o con uno eliminado), al final.
+  usuario: {
+    select: { usuario: { select: { nombres: true, fecha_eliminacion: true } } },
+    valor: t => (t.usuario && !t.usuario.fecha_eliminacion ? t.usuario.nombres : null)
+  }
 };
+
+// Cuenta de usuario vinculada a la ficha (`usuario`). La de un usuario
+// ELIMINADO no cuenta (usuariosController → NO_ELIMINADO): no se muestra y el
+// técnico queda libre para vincularlo a otro usuario. Por eso se pide
+// fecha_eliminacion y se descarta aquí, en vez de filtrar en la consulta (una
+// relación 1 a 1 opcional no admite `where` en el include).
+const SELECT_USUARIO_VINCULADO = { id: true, correo: true, nombres: true, fecha_eliminacion: true };
+function conUsuarioVisible(tecnico) {
+  if (!tecnico?.usuario) return tecnico;
+  const { fecha_eliminacion, ...usuario } = tecnico.usuario;
+  return { ...tecnico, usuario: fecha_eliminacion ? null : usuario };
+}
 
 const listar = async (req, res) => {
   try {
-    const { q, estado_operativo } = req.query;
-    const where = { estado: 1 };
+    const { q, estado_operativo, incluir_eliminados } = req.query;
     const idTec = idTecnicoFiltro(req.user);
+    // Activos. Con ?incluir_eliminados=1 también los ELIMINADOS (no los
+    // inactivos): lo pide Reportes para seguir filtrando el historial de un
+    // técnico que ya no está. Para quien solo se ve a sí mismo no aplica.
+    const where = incluir_eliminados === '1' && idTec === null
+      ? { OR: [{ estado: 1 }, { fecha_eliminacion: { not: null } }] }
+      : { estado: 1 };
     if (idTec !== null) where.id = idTec;
-    if (q) where.OR = [
-      { nombre: { contains: q, mode: 'insensitive' } },
-      { documento: { contains: q, mode: 'insensitive' } },
-      { telefono: { contains: q, mode: 'insensitive' } },
-      { especialidades: { contains: q, mode: 'insensitive' } }
-    ];
+    // Va en AND: el `where` ya puede traer su propio OR (incluir_eliminados).
+    if (q) where.AND = [{
+      OR: [
+        { nombre: { contains: q, mode: 'insensitive' } },
+        { documento: { contains: q, mode: 'insensitive' } },
+        { telefono: { contains: q, mode: 'insensitive' } },
+        { especialidades: { contains: q, mode: 'insensitive' } },
+        // También por su usuario vinculado (nombre o correo), que ahora se ve en
+        // la tabla. Uno eliminado no cuenta.
+        { usuario: { is: { fecha_eliminacion: null, OR: [
+          { nombres: { contains: q, mode: 'insensitive' } },
+          { correo: { contains: q, mode: 'insensitive' } }
+        ] } } }
+      ]
+    }];
     if (estado_operativo) where.estado_operativo = estado_operativo;
 
     // paginar() devuelve { data } cuando no llega ?page= (los dropdowns que usan
@@ -59,11 +93,14 @@ const listar = async (req, res) => {
       prisma.tbl_tecnicos,
       {
         where, orderBy: { id: 'asc' },
-        include: { usuario: { select: { id: true, correo: true } } }
+        // `usuario` = cuenta vinculada: la gestión de usuarios la usa para no
+        // ofrecer técnicos que ya tienen una (pages/Usuarios.jsx).
+        include: { usuario: { select: SELECT_USUARIO_VINCULADO } }
       },
       req.query,
       { ordenes: ORDENES_TECNICOS }
     );
+    result.data = result.data.map(conUsuarioVisible);
     res.json(result);
   } catch (err) {
     console.error(err);
@@ -84,7 +121,7 @@ const obtener = async (req, res) => {
     const tecnico = await prisma.tbl_tecnicos.findUnique({
       where: { id },
       include: {
-        usuario: { select: { id: true, correo: true, nombres: true } },
+        usuario: { select: SELECT_USUARIO_VINCULADO },
         asignaciones: {
           where: { estado: 1 },
           orderBy: { id: 'desc' },
@@ -95,7 +132,7 @@ const obtener = async (req, res) => {
       }
     });
     if (!tecnico) return res.status(404).json({ error: 'Técnico no encontrado' });
-    res.json({ data: tecnico });
+    res.json({ data: conUsuarioVisible(tecnico) });
   } catch (err) {
     console.error(err);
     res.status(500).json({ error: 'Error al obtener técnico' });
@@ -133,7 +170,7 @@ const actualizar = async (req, res) => {
     const id = Number(req.params.id);
     const data = req.body;
     const previo = await prisma.tbl_tecnicos.findUnique({ where: { id } });
-    if (!previo) return res.status(404).json({ error: 'Técnico no encontrado' });
+    if (!previo || previo.fecha_eliminacion) return res.status(404).json({ error: 'Técnico no encontrado' });
     const tecnico = await prisma.tbl_tecnicos.update({
       where: { id },
       data: {
@@ -163,7 +200,8 @@ const cambiarEstado = async (req, res) => {
     const id = Number(req.params.id);
     const { estado } = req.body;
     const previo = await prisma.tbl_tecnicos.findUnique({ where: { id } });
-    if (!previo) return res.status(404).json({ error: 'Técnico no encontrado' });
+    // Un eliminado no se reactiva por aquí (su usuario seguiría eliminado).
+    if (!previo || previo.fecha_eliminacion) return res.status(404).json({ error: 'Técnico no encontrado' });
     const tecnico = await prisma.tbl_tecnicos.update({
       where: { id },
       data: { estado: Number(estado), user_id_modification: req.user.id, date_time_modification: new Date() }
@@ -179,4 +217,104 @@ const cambiarEstado = async (req, res) => {
   }
 };
 
-module.exports = { listar, obtener, crear, actualizar, cambiarEstado };
+// ---------------------------------------------------------------------------
+// ELIMINACIÓN LÓGICA (solo Super Admin)
+// El técnico queda con estado = 0 + fecha_eliminacion: deja de listarse y de
+// ofrecerse en los selectores (todos piden estado = 1), pero su ficha se
+// conserva, así que sus asignaciones, evidencias, guías y reportes siguen con
+// su nombre. Si tiene un usuario vinculado, ese usuario se elimina en la misma
+// transacción con la regla de utils/eliminacionUsuario.js (no entra más y su
+// sesión abierta se corta).
+// No se reasigna nada: lo que tenga por ejecutar sigue a su nombre (el modal
+// de confirmación lo avisa con impactoEliminacion) y las visitas nuevas de sus
+// planes nacen sin técnico (tecnicoActivoDelPlan ya lo exige activo).
+// ---------------------------------------------------------------------------
+
+// Servicios que aún no se ejecutan (o están en ejecución).
+const ESTADOS_POR_EJECUTAR = [ESTADO_SERVICIO_PENDIENTE, ESTADO_SERVICIO_ASIGNADO, ESTADO_SERVICIO_EN_CURSO];
+
+// Técnico con su usuario vinculado VIGENTE (uno ya eliminado no cuenta).
+async function tecnicoParaEliminar(id) {
+  const tecnico = await prisma.tbl_tecnicos.findUnique({
+    where: { id },
+    include: { usuario: { select: { id: true, nombres: true, correo: true, estado: true, fecha_eliminacion: true, rol: { select: { nombre: true } } } } }
+  });
+  if (!tecnico) return null;
+  const usuario = tecnico.usuario && !tecnico.usuario.fecha_eliminacion ? tecnico.usuario : null;
+  return { tecnico, usuario };
+}
+
+/**
+ * GET /tecnicos/:id/impacto-eliminacion — lo que el modal de confirmación
+ * muestra antes de eliminar: el usuario que caerá en cadena y el trabajo que
+ * sigue a su nombre.
+ */
+const impactoEliminacion = async (req, res) => {
+  try {
+    const id = Number(req.params.id);
+    const r = await tecnicoParaEliminar(id);
+    if (!r || r.tecnico.fecha_eliminacion) return res.status(404).json({ error: 'Técnico no encontrado' });
+    const [serviciosPorEjecutar, planesActivos] = await Promise.all([
+      prisma.tbl_servicios_asignaciones.count({
+        where: { id_tecnico: id, estado: 1, servicio: { estado: 1, estado_servicio: { in: ESTADOS_POR_EJECUTAR } } }
+      }),
+      prisma.tbl_mantenimientos_planes.count({ where: { id_tecnico: id, estado: 1, estado_plan: ESTADO_PLAN_ACTIVO } })
+    ]);
+    const u = r.usuario;
+    res.json({
+      data: {
+        tecnico: { id: r.tecnico.id, nombre: r.tecnico.nombre },
+        usuario: u ? { id: u.id, nombres: u.nombres, correo: u.correo, rol: u.rol?.nombre || null } : null,
+        // El Super Admin no puede eliminarse a sí mismo, tampoco por esta vía.
+        bloqueo: u ? motivoNoEliminarUsuario(u, req.user.id)?.error || null : null,
+        servicios_por_ejecutar: serviciosPorEjecutar,
+        planes_activos: planesActivos
+      }
+    });
+  } catch (err) {
+    console.error('[tecnicos.impactoEliminacion]', err);
+    res.status(500).json({ error: 'Error al calcular el impacto de la eliminación' });
+  }
+};
+
+/** DELETE /tecnicos/:id — ver el bloque de arriba. */
+const eliminar = async (req, res) => {
+  try {
+    const id = Number(req.params.id);
+    if (!id) return res.status(400).json({ error: 'Técnico no válido' });
+    const r = await tecnicoParaEliminar(id);
+    if (!r || r.tecnico.fecha_eliminacion) return res.status(404).json({ error: 'Técnico no encontrado' });
+    const { tecnico: previo, usuario } = r;
+    if (usuario) {
+      const motivo = motivoNoEliminarUsuario(usuario, req.user.id);
+      if (motivo) {
+        return res.status(400).json({ error: `Este técnico está vinculado a tu usuario: ${motivo.error.toLowerCase()}` });
+      }
+    }
+    const ahora = new Date();
+    await prisma.$transaction(async (tx) => {
+      await tx.tbl_tecnicos.update({
+        where: { id },
+        data: { estado: 0, fecha_eliminacion: ahora, user_id_modification: req.user.id, date_time_modification: ahora }
+      });
+      if (usuario) await marcarUsuarioEliminado(tx, usuario.id, req.user.id, ahora);
+    });
+    const { usuario: _u, ...fichaPrevia } = previo;
+    await registrarAuditoria({
+      id_usuario: req.user.id, entidad: 'tbl_tecnicos', id_entidad: id, accion: 'DELETE',
+      valor_anterior: fichaPrevia,
+      valor_nuevo: { estado: 0, fecha_eliminacion: ahora, usuario_eliminado: usuario ? usuario.id : null },
+      ip: req.ip
+    });
+    if (usuario) await cerrarEliminacionUsuario(usuario, req, ahora, { por_eliminacion_tecnico: id });
+    res.json({
+      mensaje: usuario ? 'Técnico y usuario eliminados' : 'Técnico eliminado',
+      usuario_eliminado: usuario ? { id: usuario.id, nombres: usuario.nombres } : null
+    });
+  } catch (err) {
+    console.error('[tecnicos.eliminar]', err);
+    res.status(500).json({ error: 'Error al eliminar el técnico' });
+  }
+};
+
+module.exports = { listar, obtener, crear, actualizar, cambiarEstado, impactoEliminacion, eliminar };

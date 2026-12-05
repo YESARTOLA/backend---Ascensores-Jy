@@ -12,7 +12,7 @@
 const PDFDocument = require('pdfkit');
 const configuracion = require('./configuracion');
 const { obtenerDatosEmpresa } = require('./empresaEmisora');
-const prisma = require('../config/prisma');
+const { cuentasParaPdf } = require('./cuentasEmpresa');
 const { keyDesdeRuta, obtenerStream } = require('./storage');
 const { tipoDescuento, DESCUENTO_MONTO } = require('./cotizacionCalculos');
 
@@ -53,26 +53,14 @@ const PALETA = {
   fondoCabecera: '#fff7ed'
 };
 
-// Cuentas bancarias a imprimir. `seleccion` es el array de ids elegidos en la
-// versión (`cuentas_pdf`): si es un array se imprimen solo esas (activas,
-// respetando el orden elegido); si es null/undefined (versiones previas a la
-// feature) se imprimen todas las activas.
-async function obtenerCuentasBancariasPdf(seleccion) {
+// Cuentas bancarias a imprimir: solo las de la empresa emisora de la versión,
+// acotadas a su selección (`cuentas_pdf`; null = todas las de la empresa).
+// Regla en utils/cuentasEmpresa.js.
+async function obtenerCuentasBancariasPdf(seleccion, idEmpresa) {
   try {
-    if (Array.isArray(seleccion)) {
-      if (seleccion.length === 0) return [];
-      const activas = await prisma.tbl_cuentas_bancarias.findMany({
-        where: { id: { in: seleccion.map(Number) }, estado: 1 }
-      });
-      const porId = new Map(activas.map(c => [c.id, c]));
-      return seleccion.map(id => porId.get(Number(id))).filter(Boolean);
-    }
-    return await prisma.tbl_cuentas_bancarias.findMany({
-      where: { estado: 1 },
-      orderBy: [{ orden: 'asc' }, { id: 'asc' }]
-    });
+    return await cuentasParaPdf(seleccion, idEmpresa);
   } catch (_err) {
-    // Si la tabla aún no existe (antes del primer db push), no rompe el PDF.
+    // Si la tabla aún no existe (antes de migrar), no rompe el PDF.
     return [];
   }
 }
@@ -100,7 +88,7 @@ async function generarPdfCotizacion(ctx) {
   const empresa = await obtenerDatosEmpresa(ctx.version.id_empresa_emisora);
   const terminos = ctx.version.terminos || (await configuracion.obtener('COTIZACION_TERMINOS'));
   const garantia = (ctx.version.garantia || '').trim();
-  const cuentasBancarias = await obtenerCuentasBancariasPdf(ctx.version.cuentas_pdf);
+  const cuentasBancarias = await obtenerCuentasBancariasPdf(ctx.version.cuentas_pdf, ctx.version.id_empresa_emisora);
   // Fotos por ítem (las jaladas desde observaciones del técnico). Se descargan
   // una sola vez aquí; el render de la tabla es síncrono.
   const imagenesItems = await cargarImagenesItems(ctx.items);

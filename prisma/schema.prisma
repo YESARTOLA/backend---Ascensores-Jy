@@ -83,6 +83,11 @@ model tbl_usuarios {
   acceso_obras               Int                      @default(1)
   ultimo_login               DateTime?                @db.Timestamptz(6)
   estado                     Int                      @default(1)
+  // Eliminación LÓGICA (solo Super Admin): el usuario queda con estado = 0 y
+  // esta marca. No entra al sistema ni aparece en la gestión de usuarios, pero
+  // la fila se conserva para que sus registros y reportes sigan con su nombre.
+  // NULL = no eliminado (un estado = 0 sin marca es solo "Inactivo").
+  fecha_eliminacion          DateTime?                @db.Timestamptz(6)
   user_id_registration       Int?
   date_time_registration     DateTime?                @default(now()) @db.Timestamptz(6)
   user_id_modification       Int?
@@ -339,6 +344,11 @@ model tbl_tecnicos {
   estado_operativo       String                        @default("Disponible") @db.VarChar(50)
   observaciones          String?
   estado                 Int                           @default(1)
+  // Eliminación LÓGICA (solo Super Admin; arrastra a su usuario vinculado):
+  // estado = 0 + esta marca. Deja de listarse y de ofrecerse, pero la ficha se
+  // conserva para que servicios, evidencias y reportes sigan con su nombre.
+  // NULL = no eliminado.
+  fecha_eliminacion      DateTime?                     @db.Timestamptz(6)
   user_id_registration   Int?
   date_time_registration DateTime?                     @default(now()) @db.Timestamptz(6)
   user_id_modification   Int?
@@ -979,24 +989,24 @@ model tbl_emergencias_archivos {
 // ---------------------------------------------------------------------
 
 model tbl_correctivos {
-  id                     Int                      @id @default(autoincrement())
-  id_servicio            Int?                     @unique
+  id                     Int                        @id @default(autoincrement())
+  id_servicio            Int?                       @unique
   id_cliente             Int
   id_ascensor            Int
   falla                  String
-  nivel_urgencia         String                   @default("media") @db.VarChar(20)
-  fecha_reporte          DateTime                 @default(now()) @db.Timestamptz(6)
+  nivel_urgencia         String                     @default("media") @db.VarChar(20)
+  fecha_reporte          DateTime                   @default(now()) @db.Timestamptz(6)
   // En atención / Atendido / Cancelado: lo deriva el servicio (utils/estadoAtencion.js).
-  estado_correctivo      String                   @default("En atención") @db.VarChar(30)
+  estado_correctivo      String                     @default("En atención") @db.VarChar(30)
   observaciones          String?
-  estado                 Int                      @default(1)
+  estado                 Int                        @default(1)
   user_id_registration   Int?
-  date_time_registration DateTime?                @default(now()) @db.Timestamptz(6)
+  date_time_registration DateTime?                  @default(now()) @db.Timestamptz(6)
   user_id_modification   Int?
-  date_time_modification DateTime?                @db.Timestamptz(6)
-  servicio               tbl_servicios_proyectos? @relation(fields: [id_servicio], references: [id])
-  cliente                tbl_clientes             @relation(fields: [id_cliente], references: [id])
-  ascensor               tbl_ascensores           @relation(fields: [id_ascensor], references: [id])
+  date_time_modification DateTime?                  @db.Timestamptz(6)
+  servicio               tbl_servicios_proyectos?   @relation(fields: [id_servicio], references: [id])
+  cliente                tbl_clientes               @relation(fields: [id_cliente], references: [id])
+  ascensor               tbl_ascensores             @relation(fields: [id_ascensor], references: [id])
   archivos               tbl_correctivos_archivos[]
 }
 
@@ -1236,12 +1246,12 @@ model tbl_cobros_cuotas {
 }
 
 model tbl_pagos {
-  id                     Int                    @id @default(autoincrement())
+  id                     Int                      @id @default(autoincrement())
   id_cobro               Int
   numero_abono           Int
-  monto                  Decimal                @db.Decimal(12, 2)
-  fecha_pago             DateTime               @db.Date
-  metodo_pago            String                 @default("Efectivo") @db.VarChar(30)
+  monto                  Decimal                  @db.Decimal(12, 2)
+  fecha_pago             DateTime                 @db.Date
+  metodo_pago            String                   @default("Efectivo") @db.VarChar(30)
   id_archivo_comprobante Int?
   id_cuenta_bancaria     Int?
   observaciones          String?
@@ -1250,20 +1260,20 @@ model tbl_pagos {
   // cobro por su monto COMPLETO; la detracción se controla por separado con
   // sus depósitos (tbl_pagos_detracciones). null / 0 = sin detracción.
   // Regla única en utils/detraccion.js.
-  porcentaje_detraccion  Decimal?               @db.Decimal(5, 2)
-  monto_detraccion       Decimal                @default(0) @db.Decimal(12, 2)
+  porcentaje_detraccion  Decimal?                 @db.Decimal(5, 2)
+  monto_detraccion       Decimal                  @default(0) @db.Decimal(12, 2)
   registrado_por         Int?
-  estado                 Int                    @default(1)
+  estado                 Int                      @default(1)
   user_id_registration   Int?
-  date_time_registration DateTime?              @default(now()) @db.Timestamptz(6)
+  date_time_registration DateTime?                @default(now()) @db.Timestamptz(6)
   user_id_modification   Int?
-  date_time_modification DateTime?              @db.Timestamptz(6)
-  cobro                  tbl_cobros             @relation(fields: [id_cobro], references: [id], onDelete: Cascade)
+  date_time_modification DateTime?                @db.Timestamptz(6)
+  cobro                  tbl_cobros               @relation(fields: [id_cobro], references: [id], onDelete: Cascade)
   // `archivo` es el comprobante del abono (voucher, captura de la
   // transferencia). Los demás documentos (constancia de detracción, de
   // pago…) van en `documentos`.
-  archivo                tbl_archivos?          @relation(fields: [id_archivo_comprobante], references: [id])
-  cuenta_bancaria        tbl_cuentas_bancarias? @relation(fields: [id_cuenta_bancaria], references: [id])
+  archivo                tbl_archivos?            @relation(fields: [id_archivo_comprobante], references: [id])
+  cuenta_bancaria        tbl_cuentas_bancarias?   @relation(fields: [id_cuenta_bancaria], references: [id])
   documentos             tbl_pagos_archivos[]
   pagos_detraccion       tbl_pagos_detracciones[]
 }
@@ -1425,9 +1435,10 @@ model tbl_archivos {
   pagos                       tbl_pagos[]
   pagos_documentos            tbl_pagos_archivos[]
   pagos_detraccion            tbl_pagos_detracciones[]
-  cotizaciones_pdf         tbl_cotizaciones_versiones[]           @relation("CotizacionVersionPdf")
+  cotizaciones_pdf            tbl_cotizaciones_versiones[]           @relation("CotizacionVersionPdf")
   cotizaciones_respaldo       tbl_cotizaciones_versiones[]           @relation("CotizacionVersionRespaldo")
   cotizaciones_archivos       tbl_cotizaciones_archivos[]
+  cotizaciones_cuotas_docs    tbl_cotizaciones_cuotas_documentos[]
   servicios_ot                tbl_servicios_proyectos[]              @relation("ServicioOt")
   contratos_clientes_servicio tbl_clientes[]                         @relation("ClienteContratoServicio")
   contratos_clientes_proyecto tbl_clientes[]                         @relation("ClienteContratoProyecto")
@@ -1571,7 +1582,6 @@ model tbl_recordatorios {
   @@index([id_emergencia])
   @@index([id_cobro])
   @@index([id_cuota])
-
   @@index([rol_destinatario])
   @@index([id_usuario_destino])
 }
@@ -1581,8 +1591,8 @@ model tbl_recordatorios {
 // ---------------------------------------------------------------------
 
 model tbl_cotizaciones {
-  id                     Int                           @id @default(autoincrement())
-  codigo                 String                        @unique @db.VarChar(50)
+  id                     Int                                  @id @default(autoincrement())
+  codigo                 String                               @unique @db.VarChar(50)
   id_cliente             Int
   id_lead                Int?
   // Tipo de servicio PADRE (categoría funcional SERVICIOS/PROYECTOS).
@@ -1596,22 +1606,23 @@ model tbl_cotizaciones {
   // una emergencia ya atendida). Escalar (sin relación Prisma) para no colisionar
   // con la relación `servicios` existente vía id_cotizacion. NULL = flujo normal.
   id_servicio_cobro      Int?
-  estado_global          String                        @default("Cotizado") @db.VarChar(30)
-  version_activa         Int                           @default(1)
-  estado                 Int                           @default(1)
+  estado_global          String                               @default("Cotizado") @db.VarChar(30)
+  version_activa         Int                                  @default(1)
+  estado                 Int                                  @default(1)
   user_id_registration   Int?
-  date_time_registration DateTime?                     @default(now()) @db.Timestamptz(6)
+  date_time_registration DateTime?                            @default(now()) @db.Timestamptz(6)
   user_id_modification   Int?
-  date_time_modification DateTime?                     @db.Timestamptz(6)
-  cliente                tbl_clientes                  @relation(fields: [id_cliente], references: [id])
-  lead                   tbl_leads?                    @relation(fields: [id_lead], references: [id])
-  tipo_servicio          tbl_tipos_servicio            @relation("CotizacionPadre", fields: [id_tipo_servicio], references: [id])
-  subtipo_servicio       tbl_tipos_servicio            @relation("CotizacionSubtipo", fields: [id_subtipo_servicio], references: [id])
+  date_time_modification DateTime?                            @db.Timestamptz(6)
+  cliente                tbl_clientes                         @relation(fields: [id_cliente], references: [id])
+  lead                   tbl_leads?                           @relation(fields: [id_lead], references: [id])
+  tipo_servicio          tbl_tipos_servicio                   @relation("CotizacionPadre", fields: [id_tipo_servicio], references: [id])
+  subtipo_servicio       tbl_tipos_servicio                   @relation("CotizacionSubtipo", fields: [id_subtipo_servicio], references: [id])
   ascensores             tbl_cotizaciones_ascensores[]
   servicios              tbl_servicios_proyectos[]
   versiones              tbl_cotizaciones_versiones[]
   archivos               tbl_cotizaciones_archivos[]
-  observaciones_origen   tbl_servicios_observaciones[] @relation("ObservacionCotizada")
+  cuotas_documentos      tbl_cotizaciones_cuotas_documentos[]
+  observaciones_origen   tbl_servicios_observaciones[]        @relation("ObservacionCotizada")
 
   @@index([id_cliente])
   @@index([estado_global])
@@ -1633,6 +1644,31 @@ model tbl_cotizaciones_archivos {
   archivo                tbl_archivos     @relation(fields: [id_archivo], references: [id])
 
   @@index([id_cotizacion])
+}
+
+// Documentación por cuota de una cotización de Proyectos: factura, constancia
+// de pago, detracción y un documento adicional (`tipo`, catálogo en
+// utils/documentosCuotaCotizacion.js), un archivo por tipo y cuota.
+// Vive SOLO en Cotizaciones: no se copia al proyecto al aprobar ni aparece en
+// Cobros/Contabilidad (por eso no usa tbl_cotizaciones_archivos, que el
+// detalle del proyecto muestra como «Adjuntos de la cotización»).
+// Se liga al número de cuota y no a una versión: documenta el pago real de
+// esa cuota y no se pierde al crear otra versión.
+model tbl_cotizaciones_cuotas_documentos {
+  id                     Int              @id @default(autoincrement())
+  id_cotizacion          Int
+  numero_cuota           Int
+  tipo                   String           @db.VarChar(30)
+  id_archivo             Int
+  estado                 Int              @default(1)
+  user_id_registration   Int?
+  date_time_registration DateTime?        @default(now()) @db.Timestamptz(6)
+  user_id_modification   Int?
+  date_time_modification DateTime?        @db.Timestamptz(6)
+  cotizacion             tbl_cotizaciones @relation(fields: [id_cotizacion], references: [id], onDelete: Cascade)
+  archivo                tbl_archivos     @relation(fields: [id_archivo], references: [id])
+
+  @@index([id_cotizacion, numero_cuota])
 }
 
 model tbl_cotizaciones_versiones {
@@ -1745,22 +1781,38 @@ model tbl_cotizaciones_ascensores {
 // ---------------------------------------------------------------------
 
 model tbl_cuentas_bancarias {
-  id                     Int         @id @default(autoincrement())
-  nombre                 String      @db.VarChar(120)
-  banco                  String      @db.VarChar(80)
-  tipo_cuenta            String      @db.VarChar(30)
-  moneda                 String      @default("PEN") @db.VarChar(10)
-  numero_cuenta          String      @db.VarChar(50)
-  cci                    String?     @db.VarChar(50)
-  titular                String      @db.VarChar(150)
-  orden                  Int         @default(0)
-  estado                 Int         @default(1)
+  id                     Int                              @id @default(autoincrement())
+  nombre                 String                           @db.VarChar(120)
+  banco                  String                           @db.VarChar(80)
+  tipo_cuenta            String                           @db.VarChar(30)
+  moneda                 String                           @default("PEN") @db.VarChar(10)
+  numero_cuenta          String                           @db.VarChar(50)
+  cci                    String?                          @db.VarChar(50)
+  titular                String                           @db.VarChar(150)
+  orden                  Int                              @default(0)
+  estado                 Int                              @default(1)
   user_id_registration   Int?
-  date_time_registration DateTime?   @default(now()) @db.Timestamptz(6)
+  date_time_registration DateTime?                        @default(now()) @db.Timestamptz(6)
   user_id_modification   Int?
-  date_time_modification DateTime?   @db.Timestamptz(6)
+  date_time_modification DateTime?                        @db.Timestamptz(6)
   pagos                  tbl_pagos[]
   pagos_detraccion       tbl_pagos_detracciones[]
+  empresas               tbl_cuentas_bancarias_empresas[]
+}
+
+// Empresas emisoras a las que pertenece cada cuenta bancaria (una o más). Una
+// cotización solo ofrece e imprime las cuentas vinculadas a SU empresa emisora
+// (utils/cuentasEmpresa.js).
+model tbl_cuentas_bancarias_empresas {
+  id_cuenta_bancaria     Int
+  id_empresa_emisora     Int
+  user_id_registration   Int?
+  date_time_registration DateTime?             @default(now()) @db.Timestamptz(6)
+  cuenta_bancaria        tbl_cuentas_bancarias @relation(fields: [id_cuenta_bancaria], references: [id], onDelete: Cascade)
+  empresa_emisora        tbl_empresas_emisoras @relation(fields: [id_empresa_emisora], references: [id], onDelete: Cascade)
+
+  @@id([id_cuenta_bancaria, id_empresa_emisora])
+  @@index([id_empresa_emisora])
 }
 
 // ---------------------------------------------------------------------
@@ -1771,20 +1823,21 @@ model tbl_cuentas_bancarias {
 // ---------------------------------------------------------------------
 
 model tbl_empresas_emisoras {
-  id                     Int                          @id @default(autoincrement())
-  razon_social           String                       @db.VarChar(200)
-  ruc                    String                       @db.VarChar(20)
+  id                     Int                              @id @default(autoincrement())
+  razon_social           String                           @db.VarChar(200)
+  ruc                    String                           @db.VarChar(20)
   direccion              String?
-  telefono               String?                      @db.VarChar(50)
-  correo                 String?                      @db.VarChar(120)
-  es_predeterminada      Boolean                      @default(false)
-  estado                 Int                          @default(1)
+  telefono               String?                          @db.VarChar(50)
+  correo                 String?                          @db.VarChar(120)
+  es_predeterminada      Boolean                          @default(false)
+  estado                 Int                              @default(1)
   user_id_registration   Int?
-  date_time_registration DateTime?                    @default(now()) @db.Timestamptz(6)
+  date_time_registration DateTime?                        @default(now()) @db.Timestamptz(6)
   user_id_modification   Int?
-  date_time_modification DateTime?                    @db.Timestamptz(6)
-  versiones_cotizacion   tbl_cotizaciones_versiones[] @relation("CotizacionVersionEmpresaEmisora")
-  versiones_pdf          tbl_cotizaciones_versiones[] @relation("CotizacionVersionEmpresaPdf")
+  date_time_modification DateTime?                        @db.Timestamptz(6)
+  versiones_cotizacion   tbl_cotizaciones_versiones[]     @relation("CotizacionVersionEmpresaEmisora")
+  versiones_pdf          tbl_cotizaciones_versiones[]     @relation("CotizacionVersionEmpresaPdf")
+  cuentas_bancarias      tbl_cuentas_bancarias_empresas[]
 }
 
 // ---------------------------------------------------------------------

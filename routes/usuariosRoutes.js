@@ -15,5 +15,7 @@ router.get('/', permitirRoles('super_admin'), c.listar);
 router.post('/', permitirRoles('super_admin'), c.crear);
 router.put('/:id', permitirRoles('super_admin'), c.actualizar);
 router.patch('/:id/estado', permitirRoles('super_admin'), c.cambiarEstado);
+// Eliminación lógica: solo el Super Admin (ver usuariosController.eliminar).
+router.delete('/:id', permitirRoles('super_admin'), c.eliminar);
 
 module.exports = router;

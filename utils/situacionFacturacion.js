@@ -39,6 +39,8 @@ const SELECT_SITUACION_FACTURACION = {
   id_servicio: true,
   servicio: {
     select: {
+      // id_cliente: las tarjetas cuentan además los CLIENTES distintos.
+      id_cliente: true,
       moneda: true, precio_interno: true, sin_cobro: true, requiere_factura: true,
       id_mantenimiento_plan: true,
       cobro: {
@@ -94,7 +96,7 @@ const resumenFactura = (f, numeroCuota) => ({
  * @param {object|null} plan entrada de facturacionDeServiciosPlan, si el
  *   servicio factura por el mes de su plan
  * @returns {{
- *   moneda: string, facturado: number, por_facturar: number,
+ *   id_cliente: number|null, moneda: string, facturado: number, por_facturar: number,
  *   facturas: object[], cuotas_por_facturar: number[], de_plan: boolean,
  *   clave_facturado: string|null, clave_por_facturar: string|null
  * }}
@@ -104,11 +106,13 @@ const resumenFactura = (f, numeroCuota) => ({
 function situacionFacturacion(realizado, plan = null) {
   const srv = realizado?.servicio || {};
   const moneda = srv.moneda || MONEDA_POR_DEFECTO;
+  const idCliente = srv.id_cliente ?? null;
 
   if (plan) {
     const factura = plan.factura || null;
     const cuotaPendiente = !factura && plan.cuota && centavos(plan.cuota.monto) > 0;
     return {
+      id_cliente: idCliente,
       moneda,
       facturado: factura ? Number(factura.monto) : 0,
       por_facturar: cuotaPendiente ? Number(plan.cuota.monto) : 0,
@@ -144,6 +148,7 @@ function situacionFacturacion(realizado, plan = null) {
   }
 
   return {
+    id_cliente: idCliente,
     moneda,
     facturado: aSoles(facturadoCent),
     por_facturar: aSoles(Math.max(0, porFacturarCent)),
@@ -186,15 +191,16 @@ async function situacionesFacturacion(client, where) {
 /**
  * Tarjetas de Contabilidad sobre un conjunto de situaciones.
  *
- * `cantidad` cuenta servicios; los importes van POR MONEDA (PEN y USD no se
- * suman) y el comprobante / la cuota del mes de un plan entra una sola vez
- * aunque cubra varias visitas. `parciales` = servicios que están en los dos
- * grupos (facturados en parte).
+ * `cantidad` cuenta servicios y `clientes`, los clientes DISTINTOS de esos
+ * servicios; los importes van POR MONEDA (PEN y USD no se suman) y el
+ * comprobante / la cuota del mes de un plan entra una sola vez aunque cubra
+ * varias visitas. `parciales` = servicios que están en los dos grupos
+ * (facturados en parte).
  */
 function resumirFacturacion(situaciones) {
   const grupos = {
-    por_facturar: { cantidad: 0, montos: new Map(), campo: 'por_facturar', clave: 'clave_por_facturar' },
-    facturado: { cantidad: 0, montos: new Map(), campo: 'facturado', clave: 'clave_facturado' }
+    por_facturar: { cantidad: 0, clientes: new Set(), montos: new Map(), campo: 'por_facturar', clave: 'clave_por_facturar' },
+    facturado: { cantidad: 0, clientes: new Set(), montos: new Map(), campo: 'facturado', clave: 'clave_facturado' }
   };
   const sumadas = new Set();
   let parciales = 0;
@@ -205,6 +211,7 @@ function resumirFacturacion(situaciones) {
     for (const [nombre, g] of Object.entries(grupos)) {
       if (!(nombre === 'por_facturar' ? enPorFacturar : enFacturado)) continue;
       g.cantidad++;
+      if (s.id_cliente != null) g.clientes.add(s.id_cliente);
       const clave = s[g.clave];
       if (clave) {
         if (sumadas.has(clave)) continue;
@@ -216,6 +223,7 @@ function resumirFacturacion(situaciones) {
   // Array ordenado por importe descendente: la moneda principal queda primero.
   const aSalida = (g) => ({
     cantidad: g.cantidad,
+    clientes: g.clientes.size,
     montos: [...g.montos.entries()]
       .map(([moneda, cent]) => ({ moneda, total: aSoles(cent) }))
       .sort((a, b) => b.total - a.total)

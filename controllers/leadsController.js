@@ -37,6 +37,16 @@ const {
 const { eliminarObjeto } = require('../utils/storage');
 const { registrarAuditoria } = require('../utils/auditoria');
 const {
+  ACCION_LEAD,
+  INCLUDE_AUDITORIA_LEAD,
+  fotoLead,
+  diferenciasLead,
+  registrarEventoLead,
+  registrarCambioEstadoLead,
+  registrarConversionLead,
+  historialLead
+} = require('../utils/auditoriaLead');
+const {
   ESTADO_LEAD_CONSULTA,
   ESTADO_LEAD_COTIZADO,
   ESTADO_LEAD_INGRESADO,
@@ -49,41 +59,10 @@ const {
 // Cada guardado del formulario de edición con cambios reales consume 1 edición
 // (campo `ediciones`). Los roles distintos de super_admin tienen un máximo;
 // cambiar de estado, descartar, cotizar o convertir NO consumen ediciones.
-// Cada edición queda trazada en tbl_auditoria con el diff antes/después.
+// Todo movimiento del lead (alta, edición, estado, conversión…) queda en su
+// historial: ver utils/auditoriaLead.js.
 const LIMITE_EDICIONES_LEAD = 2;
 const ROL_EDICION_ILIMITADA = 'super_admin';
-const AUDITORIA_ENTIDAD_LEAD = 'tbl_leads';
-const AUDITORIA_ACCION_EDICION = 'EDICION_DATOS';
-
-// Relaciones necesarias para describir un lead en la trazabilidad.
-const INCLUDE_EDICION = {
-  cliente: { select: { nombre: true } },
-  tipo_servicio: { select: { nombre: true } },
-  ubigeo: true,
-  tipo_ascensor: { select: { nombre: true } },
-  vendedor: { select: { nombres: true } }
-};
-
-// Catálogo de datos importantes: columna editable + etiqueta y valor legible
-// para el historial (las FKs se traducen a nombres, no se exponen ids).
-const CAMPOS_EDITABLES_LEAD = [
-  { campo: 'nombre_contacto', etiqueta: 'Nombre del contacto', valor: l => l.nombre_contacto },
-  { campo: 'telefono', etiqueta: 'Teléfono', valor: l => l.telefono },
-  { campo: 'correo', etiqueta: 'Correo', valor: l => l.correo },
-  { campo: 'canal', etiqueta: 'Canal', valor: l => l.canal },
-  { campo: 'codigo_ubigeo', etiqueta: 'Ubicación', valor: l => l.ubigeo ? `${l.ubigeo.distrito}, ${l.ubigeo.provincia}, ${l.ubigeo.departamento}` : null },
-  { campo: 'id_tipo_ascensor', etiqueta: 'Tipo de ascensor', valor: l => l.tipo_ascensor?.nombre ?? null },
-  { campo: 'razon_social', etiqueta: 'Razón social', valor: l => l.razon_social },
-  { campo: 'tipo_documento', etiqueta: 'Tipo de documento', valor: l => l.tipo_documento },
-  { campo: 'ruc', etiqueta: 'RUC / DNI', valor: l => l.ruc },
-  { campo: 'buen_pagador', etiqueta: 'Referencia de pago', valor: l => l.buen_pagador },
-  { campo: 'nombre_proyecto', etiqueta: 'Nombre del proyecto', valor: l => l.nombre_proyecto },
-  { campo: 'id_tipo_servicio_solicitado', etiqueta: 'Tipo de servicio solicitado', valor: l => l.tipo_servicio?.nombre ?? null },
-  { campo: 'cliente_existente', etiqueta: '¿Cliente existente?', valor: l => (l.cliente_existente ? 'Sí' : 'No') },
-  { campo: 'id_cliente', etiqueta: 'Cliente asociado', valor: l => l.cliente?.nombre ?? null },
-  { campo: 'id_vendedor', etiqueta: 'Vendedora asignada', valor: l => l.vendedor?.nombres ?? null },
-  { campo: 'observaciones', etiqueta: 'Observaciones', valor: l => l.observaciones }
-];
 
 // El motivo de descarte solo existe mientras el lead está Descartado: es
 // obligatorio al descartar y se limpia (null) al reactivar a otro estado.
@@ -210,8 +189,10 @@ async function resolverCamposComerciales(d, { requeridos }) {
 //   codigo_ubigeo — distrito del proyecto (preciso; implica su provincia)
 //   buen_pagador  — referencia comercial (Buen pagador / No es buen pagador /
 //                   Sin calificar)
+//   estado_lead   — estado del ciclo comercial (Consulta / Pendiente / Cotizado
+//                   / Ingresado / Descartado); un valor fuera del catálogo se ignora
 function construirWhereLeads(query) {
-  const { q, id_vendedor, provincia, codigo_ubigeo, id_padre, buen_pagador } = query;
+  const { q, id_vendedor, provincia, codigo_ubigeo, id_padre, buen_pagador, estado_lead } = query;
   const where = { estado: 1 };
   const qLimpio = (q || '').trim();
   if (qLimpio) {
@@ -233,6 +214,7 @@ function construirWhereLeads(query) {
   if (id_padre === 'sin') where.id_tipo_servicio_solicitado = null;
   else if (id_padre) where.tipo_servicio = { is: { id_padre: Number(id_padre) } };
   if (buen_pagador && esBuenPagadorValido(buen_pagador)) where.buen_pagador = buen_pagador;
+  if (estado_lead && esEstadoLeadValido(estado_lead)) where.estado_lead = estado_lead;
   return where;
 }
 
@@ -342,7 +324,7 @@ const listar = async (req, res) => {
 // sabe qué recorte del listado contiene. Mismos parámetros que
 // construirWhereLeads; los ids se traducen a nombres.
 async function describirFiltrosLeads(query) {
-  const { q, id_vendedor, provincia, codigo_ubigeo, id_padre, buen_pagador } = query;
+  const { q, id_vendedor, provincia, codigo_ubigeo, id_padre, buen_pagador, estado_lead } = query;
   const partes = [];
   if (id_padre === 'sin') partes.push('Tipo de servicio: Sin clasificar');
   else if (Number(id_padre) > 0) {
@@ -361,6 +343,7 @@ async function describirFiltrosLeads(query) {
     partes.push(`Provincia: ${provincia}`);
   }
   if (buen_pagador && esBuenPagadorValido(buen_pagador)) partes.push(`Ref. de pago: ${buen_pagador}`);
+  if (estado_lead && esEstadoLeadValido(estado_lead)) partes.push(`Estado: ${estado_lead}`);
   return partes;
 }
 
@@ -426,21 +409,31 @@ const crear = async (req, res) => {
       ? { id_vendedor: req.user.id }
       : await resolverVendedorAsignado(d.id_vendedor);
     if (vendedor.error) return res.status(400).json({ error: vendedor.error });
-    const lead = await prisma.tbl_leads.create({
-      data: {
-        nombre_contacto: d.nombre_contacto,
-        telefono: d.telefono,
-        canal: d.canal || null,
-        id_tipo_servicio_solicitado: d.id_tipo_servicio_solicitado ? Number(d.id_tipo_servicio_solicitado) : null,
-        cliente_existente: d.cliente_existente ? 1 : 0,
-        id_cliente: d.id_cliente ? Number(d.id_cliente) : null,
-        id_vendedor: vendedor.id_vendedor ?? null,
-        estado_lead: ESTADO_LEAD_CONSULTA,
-        observaciones: d.observaciones || null,
-        ...comerciales.data,
-        user_id_registration: req.user.id,
-        rol_codigo_registrador: req.user.rol_codigo || null
-      }
+    // Alta + auditoría en una sola transacción: el lead nace con su primer
+    // evento del historial (quién lo registró y con qué datos).
+    const lead = await prisma.$transaction(async (tx) => {
+      const creado = await tx.tbl_leads.create({
+        data: {
+          nombre_contacto: d.nombre_contacto,
+          telefono: d.telefono,
+          canal: d.canal || null,
+          id_tipo_servicio_solicitado: d.id_tipo_servicio_solicitado ? Number(d.id_tipo_servicio_solicitado) : null,
+          cliente_existente: d.cliente_existente ? 1 : 0,
+          id_cliente: d.id_cliente ? Number(d.id_cliente) : null,
+          id_vendedor: vendedor.id_vendedor ?? null,
+          estado_lead: ESTADO_LEAD_CONSULTA,
+          observaciones: d.observaciones || null,
+          ...comerciales.data,
+          user_id_registration: req.user.id,
+          rol_codigo_registrador: req.user.rol_codigo || null
+        },
+        include: INCLUDE_AUDITORIA_LEAD
+      });
+      await registrarEventoLead(tx, {
+        idLead: creado.id, idUsuario: req.user.id, rolCodigo: req.user.rol_codigo, accion: ACCION_LEAD.CREACION,
+        nuevo: fotoLead(creado), ip: req.ip
+      });
+      return creado;
     });
     res.status(201).json({ data: lead });
   } catch (err) {
@@ -456,7 +449,7 @@ const actualizar = async (req, res) => {
   try {
     const id = Number(req.params.id);
     const d = req.body;
-    const acceso = await cargarLeadPermitido(req, id, INCLUDE_EDICION);
+    const acceso = await cargarLeadPermitido(req, id, INCLUDE_AUDITORIA_LEAD);
     if (acceso.error) return res.status(404).json({ error: acceso.error });
     const previo = acceso.lead;
     const comerciales = await resolverCamposComerciales(d, { requeridos: false });
@@ -534,20 +527,13 @@ const actualizar = async (req, res) => {
           user_id_modification: req.user.id, date_time_modification: new Date()
         }
       });
-      const nuevo = await tx.tbl_leads.findUnique({ where: { id }, include: INCLUDE_EDICION });
-      const cambios = CAMPOS_EDITABLES_LEAD
-        .map(c => ({ etiqueta: c.etiqueta, anterior: c.valor(previo) ?? null, nuevo: c.valor(nuevo) ?? null }))
-        .filter(c => c.anterior !== c.nuevo);
-      await tx.tbl_auditoria.create({
-        data: {
-          id_usuario: req.user.id,
-          entidad: AUDITORIA_ENTIDAD_LEAD,
-          id_entidad: id,
-          accion: AUDITORIA_ACCION_EDICION,
-          valor_anterior: Object.fromEntries(cambios.map(c => [c.etiqueta, c.anterior])),
-          valor_nuevo: Object.fromEntries(cambios.map(c => [c.etiqueta, c.nuevo])),
-          ip: req.ip || null
-        }
+      const nuevo = await tx.tbl_leads.findUnique({ where: { id }, include: INCLUDE_AUDITORIA_LEAD });
+      const cambios = diferenciasLead(previo, nuevo);
+      await registrarEventoLead(tx, {
+        idLead: id, idUsuario: req.user.id, rolCodigo: req.user.rol_codigo, accion: ACCION_LEAD.EDICION,
+        anterior: cambios.anterior, nuevo: cambios.nuevo,
+        detalle: esIlimitado ? null : `Edición ${previo.ediciones + 1} de ${LIMITE_EDICIONES_LEAD}`,
+        ip: req.ip
       });
       return nuevo;
     });
@@ -558,29 +544,15 @@ const actualizar = async (req, res) => {
   }
 };
 
-// Trazabilidad de ediciones del lead (solo super_admin, ver leadsRoutes):
-// devuelve cada edición con fecha, usuario y campos cambiados antes/después.
+// Historial (auditoría) del lead: quién hizo qué y cuándo, con los datos de
+// antes y después de cada cambio. Lo arma utils/auditoriaLead.js; los roles que
+// lo consultan están en utils/accesoLeads.js (ROLES_HISTORIAL_LEAD).
 const historial = async (req, res) => {
   try {
     const id = Number(req.params.id);
-    const eventos = await prisma.tbl_auditoria.findMany({
-      where: { entidad: AUDITORIA_ENTIDAD_LEAD, id_entidad: id, accion: AUDITORIA_ACCION_EDICION, estado: 1 },
-      orderBy: { fecha_evento: 'desc' }
-    });
-    const idsUsuarios = [...new Set(eventos.map(e => e.id_usuario).filter(Boolean))];
-    const usuariosMap = idsUsuarios.length === 0
-      ? new Map()
-      : new Map((await prisma.tbl_usuarios.findMany({
-          where: { id: { in: idsUsuarios } },
-          select: { id: true, nombres: true }
-        })).map(u => [u.id, u.nombres]));
-    const data = eventos.map(e => ({
-      id: e.id,
-      fecha: e.fecha_evento,
-      usuario: e.id_usuario ? (usuariosMap.get(e.id_usuario) || `Usuario ${e.id_usuario}`) : null,
-      anterior: e.valor_anterior || {},
-      nuevo: e.valor_nuevo || {}
-    }));
+    const acceso = await cargarLeadPermitido(req, id);
+    if (acceso.error) return res.status(404).json({ error: acceso.error });
+    const data = await historialLead(acceso.lead);
     res.json({ data });
   } catch (err) {
     console.error(err);
@@ -721,14 +693,25 @@ const convertir = async (req, res) => {
     // Los documentos libres del lead (tbl_leads_archivos) NO se copian ni se
     // mueven al cliente/servicio: son el expediente comercial del prospecto y
     // se quedan en el lead, que sigue consultable con estado "Ingresado".
-    await prisma.tbl_leads.update({
-      where: { id },
-      data: {
-        estado_lead: ESTADO_LEAD_INGRESADO,
-        id_servicio_convertido: servicio.id,
-        id_cliente: Number(d.id_cliente),
-        user_id_modification: req.user.id, date_time_modification: new Date()
-      }
+    const cliente = await prisma.tbl_clientes.findUnique({
+      where: { id: Number(d.id_cliente) }, select: { nombre: true }
+    });
+    await prisma.$transaction(async (tx) => {
+      await tx.tbl_leads.update({
+        where: { id },
+        data: {
+          estado_lead: ESTADO_LEAD_INGRESADO,
+          id_servicio_convertido: servicio.id,
+          id_cliente: Number(d.id_cliente),
+          user_id_modification: req.user.id, date_time_modification: new Date()
+        }
+      });
+      await registrarConversionLead(tx, {
+        idLead: id, idUsuario: req.user.id, rolCodigo: req.user.rol_codigo,
+        previo: { estado_lead: lead.estado_lead },
+        servicio, cliente: cliente?.nombre || null,
+        detalle: 'Conversión directa desde Leads', ip: req.ip
+      });
     });
     res.json({ data: { servicio, lead_id: id } });
   } catch (err) {
@@ -748,13 +731,22 @@ const cambiarEstado = async (req, res) => {
     if (motivo.error) return res.status(400).json({ error: motivo.error });
     const acceso = await cargarLeadPermitido(req, id);
     if (acceso.error) return res.status(404).json({ error: acceso.error });
-    const lead = await prisma.tbl_leads.update({
-      where: { id },
-      data: {
-        estado_lead,
-        motivo_descarte: motivo.motivo_descarte,
-        user_id_modification: req.user.id, date_time_modification: new Date()
-      }
+    const lead = await prisma.$transaction(async (tx) => {
+      const actualizado = await tx.tbl_leads.update({
+        where: { id },
+        data: {
+          estado_lead,
+          motivo_descarte: motivo.motivo_descarte,
+          user_id_modification: req.user.id, date_time_modification: new Date()
+        }
+      });
+      await registrarCambioEstadoLead(tx, {
+        idLead: id, idUsuario: req.user.id, rolCodigo: req.user.rol_codigo,
+        previo: acceso.lead,
+        nuevo: { estado_lead, motivo_descarte: motivo.motivo_descarte },
+        ip: req.ip
+      });
+      return actualizado;
     });
     res.json({ data: lead });
   } catch (err) {
@@ -832,6 +824,13 @@ const subirCotizacion = async (req, res) => {
             motivo_descarte: null,
             user_id_modification: req.user.id, date_time_modification: new Date()
           }
+        });
+        await registrarCambioEstadoLead(tx, {
+          idLead: id, idUsuario: req.user.id, rolCodigo: req.user.rol_codigo,
+          previo: lead,
+          nuevo: { estado_lead: ESTADO_LEAD_COTIZADO, motivo_descarte: null },
+          detalle: `Al adjuntar la cotización en PDF (versión ${creada.version})`,
+          ip: req.ip
         });
       }
       return creada;

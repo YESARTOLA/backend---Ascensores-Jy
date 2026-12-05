@@ -331,7 +331,9 @@ const cobros = async (req, res) => {
 const tecnicos = async (_req, res) => {
   try {
     const tecs = await prisma.tbl_tecnicos.findMany({
-      where: { estado: 1 },
+      // Activos y, para no borrar su historial del reporte, los ELIMINADOS que
+      // tienen asignaciones (van rotulados con `eliminado`).
+      where: { OR: [{ estado: 1 }, { fecha_eliminacion: { not: null }, asignaciones: { some: { estado: 1 } } }] },
       include: {
         asignaciones: {
           where: { estado: 1 },
@@ -343,7 +345,7 @@ const tecnicos = async (_req, res) => {
       const asignados = t.asignaciones.length;
       const finalizados = t.asignaciones.filter(a => a.servicio?.estado_servicio?.startsWith('Finalizado') || a.servicio?.estado_servicio === 'Cerrado').length;
       const enCurso = t.asignaciones.filter(a => a.servicio?.estado_servicio === 'En curso').length;
-      return { id: t.id, nombre: t.nombre, estado_operativo: t.estado_operativo, asignados, finalizados, enCurso };
+      return { id: t.id, nombre: t.nombre, estado_operativo: t.estado_operativo, eliminado: !!t.fecha_eliminacion, asignados, finalizados, enCurso };
     });
     res.json({ data });
   } catch (err) {

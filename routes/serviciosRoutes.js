@@ -22,10 +22,11 @@ router.patch('/:id/requiere-factura', permitirRoles('super_admin', 'admin', 'coo
 // Datos de apoyo que carga el coordinador: contacto en sitio y cuarto de máquinas.
 router.patch('/:id/datos-contacto', permitirRoles('super_admin', 'admin', 'coordinador'), c.actualizarDatosContacto);
 router.post('/:id/asignar', permitirRoles('super_admin', 'admin', 'coordinador'), c.asignarTecnicos);
-// Cierre del servicio: solo quien lo ejecuta (técnico responsable) o admin. El
-// controlador valida además que el técnico sea el responsable documental y que
-// el servicio siga 'En curso' (no se finaliza dos veces).
-router.post('/:id/finalizar', permitirRoles('super_admin', 'admin', 'tecnico'), c.finalizarServicio);
+// Cierre del servicio: quien lo ejecuta (técnico responsable), admin y, en los
+// CORRECTIVOS, también el coordinador. El controlador valida además que el
+// técnico sea el responsable documental, que el coordinador solo cierre
+// correctivos y que el servicio siga 'En curso' (no se finaliza dos veces).
+router.post('/:id/finalizar', permitirRoles('super_admin', 'admin', 'tecnico', 'coordinador'), c.finalizarServicio);
 // Habilita el cierre de un servicio cuyo plazo (SERVICIO_CIERRE_PLAZO_DIAS) venció.
 // Permiso puntual y exclusivo del super administrador; se consume al finalizarse.
 router.patch('/:id/habilitar-cierre', permitirRoles('super_admin'), c.habilitarCierreFueraPlazo);

@@ -8,7 +8,8 @@ const {
   ROLES_EDICION_LEAD,
   ROLES_ESTADO_LEAD,
   ROLES_GESTION_LEAD,
-  ROLES_CONVERSION_LEAD
+  ROLES_CONVERSION_LEAD,
+  ROLES_HISTORIAL_LEAD
 } = require('../utils/accesoLeads');
 const c = require('../controllers/leadsController');
 
@@ -27,7 +28,8 @@ router.get('/asignables', permitirRoles(...ROLES_LECTURA_LEAD), c.listarAsignabl
 router.get('/duplicados', permitirRoles(...ROLES_EDICION_LEAD), c.verificarDuplicados);
 router.post('/', permitirRoles(...ROLES_ALTA_LEAD), c.crear);
 router.put('/:id', permitirRoles(...ROLES_EDICION_LEAD), c.actualizar);
-router.get('/:id/historial', permitirRoles('super_admin'), c.historial);
+// Auditoría del lead (alta, ediciones, estado, cotizaciones, documentos, conversión).
+router.get('/:id/historial', permitirRoles(...ROLES_HISTORIAL_LEAD), c.historial);
 router.patch('/:id/estado', permitirRoles(...ROLES_ESTADO_LEAD), c.cambiarEstado);
 router.post('/:id/convertir', permitirRoles(...ROLES_CONVERSION_LEAD), c.convertir);
 router.get('/:id/cotizaciones', permitirRoles(...ROLES_LECTURA_LEAD), c.listarCotizaciones);

@@ -73,4 +73,9 @@ router.get('/:id/versiones/:v/pdf', permitirRoles('super_admin', 'admin', 'conta
 router.post('/:id/archivos', permitirRoles('super_admin', 'admin'), c.agregarArchivo);
 router.delete('/:id/archivos/:idAdjunto', permitirRoles('super_admin', 'admin'), c.eliminarArchivo);
 
+// Documentación por cuota (solo Proyectos): un archivo por tipo y cuota
+// (factura, constancia_pago, detraccion, adicional). PUT adjunta o reemplaza.
+router.put('/:id/cuotas/:numero/documentos/:tipo', permitirRoles('super_admin', 'admin'), c.adjuntarDocumentoCuota);
+router.delete('/:id/cuotas/:numero/documentos/:tipo', permitirRoles('super_admin', 'admin'), c.quitarDocumentoCuota);
+
 module.exports = router;
