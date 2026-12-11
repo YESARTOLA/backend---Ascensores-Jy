@@ -19,7 +19,7 @@
 const prisma = require('../config/prisma');
 const { mapaUsuariosPorId } = require('./resolverUsuarios');
 const { ymdDeFecha } = require('./tiempo');
-const { URGENCIAS } = require('./urgenciaAtencion');
+const { URGENCIAS, ETIQUETAS_ANTERIORES } = require('./urgenciaAtencion');
 
 // Tope de eventos por historial: de sobra para un registro; evita respuestas
 // gigantes si algo se editara en bucle.
@@ -27,9 +27,13 @@ const MAX_EVENTOS = 500;
 
 const MOMENTOS = { Antes: 'Antes', Despues: 'Después', Coordinacion: 'Coordinación' };
 const RESPUESTAS = { si: 'Sí', no: 'No', na: 'N/A' };
-// Urgencia (informativa) de la emergencia: código → etiqueta. Los valores
-// anteriores (alta / media / baja) se muestran tal cual.
-const URGENCIAS_EMERGENCIA = Object.fromEntries((URGENCIAS.emergencia || []).map(u => [u.codigo, u.etiqueta]));
+// «Estado interno» (informativo) de la emergencia: código → etiqueta. Incluye
+// los valores que ya no se ofrecen (En seguimiento, alta / media / baja) para
+// que los cambios antiguos de la auditoría se sigan leyendo.
+const URGENCIAS_EMERGENCIA = {
+  ...ETIQUETAS_ANTERIORES,
+  ...Object.fromEntries((URGENCIAS.emergencia || []).map(u => [u.codigo, u.etiqueta]))
+};
 
 const ACCION_TEXTO_DEFECTO = {
   CREATE: 'Registró',

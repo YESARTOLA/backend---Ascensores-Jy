@@ -7,8 +7,12 @@
  * estado) y se puede cambiar en cualquier momento, aunque el servicio ya haya
  * salido a campo o la atención esté cerrada (PATCH /:id/urgencia).
  *
- *   Emergencias: En seguimiento · Cotizado · Aceptado
+ *   Emergencias: Observación · Cotizado · Aceptado
  *   Correctivos: Urgente · Programación · Importación
+ *
+ * «Observación» reemplazó a «En seguimiento» el 11/12/2026 (pedido de la
+ * usuaria); la migración 20261211120000_emergencia_estado_interno_observacion
+ * pasó las emergencias que lo tenían.
  *
  * Los registros anteriores conservan su valor antiguo (alta / media / baja):
  * se muestran tal cual como «valor anterior» y se reemplazan al elegir una de
@@ -19,7 +23,7 @@
 
 const URGENCIAS = {
   emergencia: [
-    { codigo: 'en_seguimiento', etiqueta: 'En seguimiento' },
+    { codigo: 'observacion', etiqueta: 'Observación' },
     { codigo: 'cotizado', etiqueta: 'Cotizado' },
     { codigo: 'aceptado', etiqueta: 'Aceptado' }
   ],
@@ -32,7 +36,11 @@ const URGENCIAS = {
 
 // Valor con que nace el registro si nadie elige otro (alta desde el módulo,
 // aprobación de cotización, conversión de lead o alta de servicio).
-const URGENCIA_INICIAL = { emergencia: 'en_seguimiento', correctivo: 'programacion' };
+const URGENCIA_INICIAL = { emergencia: 'observacion', correctivo: 'programacion' };
+
+// Valores que ya no se ofrecen, para leer los que quedan en la auditoría
+// (Historial) o en registros antiguos.
+const ETIQUETAS_ANTERIORES = { en_seguimiento: 'En seguimiento', alta: 'Alta', media: 'Media', baja: 'Baja' };
 
 // Prioridad del servicio vinculado: ya no sale de la urgencia (que dejó de ser
 // un nivel), sino del módulo, con los mismos valores que antes tenían por
@@ -118,6 +126,7 @@ function cambiarUrgenciaHandler({ modulo, tabla, whereVisibles }) {
 module.exports = {
   URGENCIAS,
   URGENCIA_INICIAL,
+  ETIQUETAS_ANTERIORES,
   PRIORIDAD_SERVICIO,
   esUrgenciaValida,
   urgenciaParaAlta,

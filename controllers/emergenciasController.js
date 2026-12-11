@@ -197,7 +197,7 @@ const ORDENES_EMERGENCIAS = {
     }
   },
   estado: ordenPorCatalogo('estado_emergencia', ESTADOS_EMERGENCIA),
-  // En seguimiento → Cotizado → Aceptado; los valores anteriores, detrás.
+  // Observación → Cotizado → Aceptado; los valores anteriores, detrás.
   urgencia: { select: { nivel_urgencia: true }, valor: e => rangoUrgencia('emergencia', e.nivel_urgencia) },
   servicio: dir => ({ servicio: { codigo: dir } }),
   // Técnicos asignados, unidos como en la celda.
