@@ -74,7 +74,10 @@ const operativos = async (req, res) => {
         asignaciones: { include: { tecnico: { select: { nombre: true } } }, where: { estado: 1 } },
         // Datos financieros del cobro (fuente única, la misma de Gestión de
         // cobros) para mostrar cuánto se lleva cobrado y cuánto falta pagar.
-        cobro: { select: { total_abonado: true, saldo_pendiente: true, moneda: true } }
+        cobro: { select: { total_abonado: true, saldo_pendiente: true, moneda: true } },
+        // Visita de plan: nace con precio_interno = 0, su importe es el mensual
+        // del plan (frontend PrecioServicio). servicioSinPrecios lo anula.
+        mantenimiento_plan: { select: { id: true, monto_mensual: true, moneda: true } }
       }
     });
 
@@ -185,7 +188,9 @@ const serviciosFinalizados = async (req, res) => {
             cliente: true,
             ascensores: { where: { estado: 1 }, include: { ascensor: true } },
             tipo_servicio: true,
-            asignaciones: { where: { estado: 1 }, include: { tecnico: true } }
+            asignaciones: { where: { estado: 1 }, include: { tecnico: true } },
+            // Precio de la visita de plan: el mensual del plan (PrecioServicio).
+            mantenimiento_plan: { select: { id: true, monto_mensual: true, moneda: true } }
           }
         }
       }
@@ -277,7 +282,9 @@ const historialTecnicoAscensor = async (req, res) => {
           ascensores: { where: { estado: 1 }, include: { ascensor: true } },
           asignaciones: { where: { estado: 1 }, include: { tecnico: true } },
           guias: { where: { estado: 1 } },
-          evidencias: { where: { estado: 1 } }
+          evidencias: { where: { estado: 1 } },
+          // Precio de la visita de plan: el mensual del plan (PrecioServicio).
+          mantenimiento_plan: { select: { id: true, monto_mensual: true, moneda: true } }
         }
       }),
       prisma.tbl_emergencias.findMany({
@@ -634,7 +641,11 @@ const facturados = async (req, res) => {
       },
       include: {
         servicio: {
-          include: { cliente: true, ascensores: { where: { estado: 1 }, include: { ascensor: true } }, tipo_servicio: true, facturas: true, cobro: true }
+          include: {
+            cliente: true, ascensores: { where: { estado: 1 }, include: { ascensor: true } }, tipo_servicio: true, facturas: true, cobro: true,
+            // Precio de la visita de plan: el mensual del plan (PrecioServicio).
+            mantenimiento_plan: { select: { id: true, monto_mensual: true, moneda: true } }
+          }
         }
       },
       orderBy: { fecha_realizacion: 'desc' }

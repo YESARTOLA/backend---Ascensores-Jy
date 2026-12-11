@@ -18,6 +18,11 @@
  * está enganchado a ninguna, de la ventana del plan en que cae su fecha
  * programada.
  *
+ * También el ESTADO DEL SERVICIO (estado_servicio) una vez aprobada su
+ * revisión administrativa: 'A gestión de cobro', 'Cobrado total', 'Facturado'…
+ * salen de la cuota de su mes (estadoServicioDelMes), no de su precio propio,
+ * que en una visita de plan siempre es 0.
+ *
  * Quedan fuera los planes legacy (sin cobro de plan, o servicios con cobro
  * propio vivo): facturan y cobran por servicio, como cualquier otro
  * (facturasController.recomputarEstadoFacturacionServicio, cobrosController).
@@ -29,10 +34,25 @@ const {
   ESTADO_FACTURA_ENVIADA,
   ESTADO_FACTURACION_SIN,
   ESTADO_FACTURACION_FACTURADO,
-  ESTADO_FACTURACION_ENVIADA
+  ESTADO_FACTURACION_ENVIADA,
+  esFacturado
 } = require('./estadoFactura');
+const {
+  estadoServicioDesdeCobro,
+  cambiarEstadoServicioSiEstaEn,
+  ESTADOS_SERVICIO_EN_COBRO
+} = require('./estadoServicio');
 
 const ESTADO_COBRO_SIN = 'Sin cobro';
+
+/**
+ * Estados de una visita de plan que ya pasó la revisión administrativa: los
+ * que dicta la cuota de su mes y se realinean con ella. 'Cerrado' entra porque
+ * aquí también es derivado (mes facturado y pagado): si se anula la factura o
+ * se revierte el mes, la visita vuelve atrás. Las anteriores a la revisión
+ * ('Finalizado', 'En revisión administrativa') las mueve revisarServicio.
+ */
+const ESTADOS_SERVICIO_PLAN_POST_REVISION = [...ESTADOS_SERVICIO_EN_COBRO, 'Cerrado'];
 
 function estadoFacturacionDeFactura(factura) {
   if (!factura) return ESTADO_FACTURACION_SIN;
@@ -63,6 +83,58 @@ function estadoCobroDeCuota(cuota, estadoCobroPlan, ahora = new Date()) {
   return pagado > 0 ? 'Parcialmente pagado' : 'Pendiente de iniciar';
 }
 
+/**
+ * ¿La cuota del mes excluyó del cobro a TODOS los ascensores de esta visita?
+ * `ascensores_mes` es la foto que guardó la aprobación del mes
+ * ([{ id_ascensor, facturado }], NULL = se facturan todos).
+ */
+function ascensoresExcluidosDelMes(cuota, idsAscensor) {
+  const foto = Array.isArray(cuota?.ascensores_mes) ? cuota.ascensores_mes : null;
+  if (!foto || idsAscensor.length === 0) return false;
+  const facturado = new Map(foto.map(a => [Number(a.id_ascensor), a.facturado !== false]));
+  return idsAscensor.every(id => facturado.get(Number(id)) === false);
+}
+
+/**
+ * Estado del SERVICIO de un mantenimiento de plan, una vez aprobada su revisión
+ * administrativa, según el MES del plan en que cae. Es la misma regla de un
+ * servicio con cobro propio (estadoServicioDesdeCobro), aplicada a la cuota del
+ * mes: la visita nace con precio 0 (lo cobrado es el mensual del plan), así que
+ * mirar su precio la daba siempre por «Cobrado total» aunque el mes no se
+ * hubiera cobrado.
+ *
+ *   · Nada que cobrar → 'Cobrado total', como cualquier servicio sin importe:
+ *     visita gratuita (sin_cobro), mes aprobado en 0, ascensor excluido del
+ *     cobro del mes o plan sin monto mensual.
+ *   · Mes aún sin aprobar (sin cuota): 'Facturado' si una factura general del
+ *     plan ya lo cubre; si no, 'A gestión de cobro'.
+ *   · Cobro del plan cerrado → 'Cerrado' si el mes está facturado; si no,
+ *     'Cobrado total' (lo mismo que hace cerrarCobro con un servicio).
+ *   · Si no, por la cuota: facturada y saldada → 'Cerrado'; facturada →
+ *     'Facturado'; pagada → 'Cobrado total'; con abonos → 'Cobrado parcial';
+ *     vencida sin abonos → 'En cobro'; si no → 'A gestión de cobro'.
+ *
+ * @param {object} info  entrada de facturacionDeServiciosPlan
+ * @param {{ sin_cobro?: number, ids_ascensor?: number[], monto_mensual?: any }} datos
+ */
+function estadoServicioDelMes(info, { sin_cobro, ids_ascensor = [], monto_mensual } = {}) {
+  const facturado = esFacturado(info.estado_facturacion);
+  const cuota = info.cuota;
+  if (Number(sin_cobro) === 1) return 'Cobrado total';
+  if (!cuota) {
+    if (facturado) return 'Facturado';
+    return centavos(monto_mensual) > 0 ? 'A gestión de cobro' : 'Cobrado total';
+  }
+  if (centavos(cuota.monto) <= 0 || ascensoresExcluidosDelMes(cuota, ids_ascensor)) return 'Cobrado total';
+  if (info.estado_cobro === 'Cerrado') return facturado ? 'Cerrado' : 'Cobrado total';
+  return estadoServicioDesdeCobro({
+    estado_cobro: info.estado_cobro,
+    total_abonado: cuota.monto_pagado,
+    saldo_pendiente: Math.max(0, centavos(cuota.monto) - centavos(cuota.monto_pagado)) / 100,
+    facturado
+  });
+}
+
 // Mes del plan (1..duracion) cuya ventana contiene `fechaYMD`, o null.
 function mesPorFecha(fechaInicioYMD, fechaYMD, duracion) {
   if (!fechaInicioYMD || !fechaYMD || fechaYMD < fechaInicioYMD) return null;
@@ -80,8 +152,11 @@ function mesPorFecha(fechaInicioYMD, fechaYMD, duracion) {
  * @returns {Promise<Map<number, {
  *   id_mantenimiento_plan: number, id_cobro: number, numero_mes: number|null,
  *   id_cuota: number|null, numero_cuota: number|null, cuota: object|null,
- *   factura: object|null, estado_facturacion: string, estado_cobro: string
+ *   factura: object|null, estado_facturacion: string, estado_cobro: string,
+ *   estado_servicio: string, estado_servicio_mes: string
  * }>>} solo trae los servicios que facturan y cobran por mes del plan.
+ *   `estado_servicio` es el guardado; `estado_servicio_mes`, el que le
+ *   corresponde por su mes una vez aprobada la revisión (estadoServicioDelMes).
  */
 async function facturacionDeServiciosPlan(client, idsServicio) {
   const salida = new Map();
@@ -90,7 +165,11 @@ async function facturacionDeServiciosPlan(client, idsServicio) {
 
   const servicios = await client.tbl_servicios_proyectos.findMany({
     where: { id: { in: ids }, id_mantenimiento_plan: { not: null } },
-    select: { id: true, id_mantenimiento_plan: true, fecha_programada: true, cobro: { select: { estado: true } } }
+    select: {
+      id: true, id_mantenimiento_plan: true, fecha_programada: true, sin_cobro: true, estado_servicio: true,
+      cobro: { select: { estado: true } },
+      ascensores: { where: { estado: 1 }, select: { id_ascensor: true } }
+    }
   });
   // Legacy con cobro propio vivo: factura por servicio (misma excepción que
   // facturasController.crear).
@@ -100,7 +179,7 @@ async function facturacionDeServiciosPlan(client, idsServicio) {
   const planes = await client.tbl_mantenimientos_planes.findMany({
     where: { id: { in: [...new Set(sinCobroPropio.map(s => s.id_mantenimiento_plan))] } },
     select: {
-      id: true, fecha_inicio: true, duracion_meses: true, tipo_plan: true,
+      id: true, fecha_inicio: true, duracion_meses: true, tipo_plan: true, monto_mensual: true,
       cobro: { select: { id: true, estado: true, estado_cobro: true } }
     }
   });
@@ -117,7 +196,8 @@ async function facturacionDeServiciosPlan(client, idsServicio) {
       where: { id_cobro: { in: [...planPorId.values()].map(p => p.cobro.id) }, estado: 1, numero_mes: { not: null } },
       select: {
         id: true, id_cobro: true, numero_mes: true, numero_cuota: true,
-        monto: true, monto_pagado: true, estado_cuota: true, fecha_vencimiento: true, fecha_pago: true
+        monto: true, monto_pagado: true, estado_cuota: true, fecha_vencimiento: true, fecha_pago: true,
+        ascensores_mes: true
       }
     }),
     client.tbl_facturas.findMany({
@@ -143,7 +223,7 @@ async function facturacionDeServiciosPlan(client, idsServicio) {
       ?? mesPorFecha(ymdDeFecha(plan.fecha_inicio), ymdDeFecha(s.fecha_programada), duracion);
     const cuota = numeroMes != null ? cuotaPorMes.get(`${plan.cobro.id}:${numeroMes}`) || null : null;
     const factura = generalPorPlan.get(plan.id) || (cuota ? facturaPorCuota.get(cuota.id) : null) || null;
-    salida.set(s.id, {
+    const info = {
       id_mantenimiento_plan: plan.id,
       id_cobro: plan.cobro.id,
       numero_mes: numeroMes ?? null,
@@ -155,15 +235,34 @@ async function facturacionDeServiciosPlan(client, idsServicio) {
             monto_pagado: Number(cuota.monto_pagado || 0),
             estado_cuota: cuota.estado_cuota,
             fecha_vencimiento: cuota.fecha_vencimiento,
-            fecha_pago: cuota.fecha_pago
+            fecha_pago: cuota.fecha_pago,
+            ascensores_mes: cuota.ascensores_mes ?? null
           }
         : null,
       factura,
       estado_facturacion: estadoFacturacionDeFactura(factura),
-      estado_cobro: estadoCobroDeCuota(cuota, plan.cobro.estado_cobro, ahora)
+      estado_cobro: estadoCobroDeCuota(cuota, plan.cobro.estado_cobro, ahora),
+      estado_servicio: s.estado_servicio
+    };
+    info.estado_servicio_mes = estadoServicioDelMes(info, {
+      sin_cobro: s.sin_cobro,
+      ids_ascensor: (s.ascensores || []).map(a => a.id_ascensor),
+      monto_mensual: plan.monto_mensual
     });
+    salida.set(s.id, info);
   }
   return salida;
+}
+
+/**
+ * ¿Hay que mover el estado_servicio de esta visita para alinearlo con su mes?
+ * Solo las que ya pasaron la revisión administrativa (ver
+ * ESTADOS_SERVICIO_PLAN_POST_REVISION).
+ */
+function estadoServicioDesalineado(info) {
+  return !!info
+    && ESTADOS_SERVICIO_PLAN_POST_REVISION.includes(info.estado_servicio)
+    && info.estado_servicio_mes !== info.estado_servicio;
 }
 
 /**
@@ -173,7 +272,12 @@ async function facturacionDeServiciosPlan(client, idsServicio) {
  * repite Contabilidad al leer si algo quedó desalineado (p. ej. una cuota que
  * venció). Idempotente: solo escribe las filas que cambian.
  *
- * @returns {Promise<{ actualizados: number }>}
+ * También alinea el estado_servicio de las visitas que ya pasaron la revisión
+ * administrativa (estadoServicioDelMes), con su paso por el historial de
+ * estados. Ese paso usa el cliente global (cambiarEstadoServicioSiEstaEn):
+ * llamar FUERA de una transacción, como hacen todos los llamadores.
+ *
+ * @returns {Promise<{ actualizados: number, estados: number }>}
  */
 async function sincronizarFacturacionServiciosPlan(client, idPlan, idUsuario = null) {
   const realizados = await client.tbl_servicios_realizados.findMany({
@@ -181,6 +285,7 @@ async function sincronizarFacturacionServiciosPlan(client, idPlan, idUsuario = n
     select: { id_servicio: true, estado_facturacion: true, estado_cobro: true }
   });
   const situacion = await facturacionDeServiciosPlan(client, realizados.map(r => r.id_servicio));
+  const estados = await alinearEstadoServicios(situacion, idUsuario);
 
   const grupos = new Map(); // "facturacion|cobro" → { data, ids }
   for (const r of realizados) {
@@ -201,7 +306,26 @@ async function sincronizarFacturacionServiciosPlan(client, idPlan, idUsuario = n
     });
     actualizados += r.count;
   }
-  return { actualizados };
+  return { actualizados, estados };
+}
+
+// Mueve el estado_servicio de las visitas desalineadas con su mes. Condicionado
+// al estado leído: si otra petición lo movió entre medias, no se pisa.
+async function alinearEstadoServicios(situacion, idUsuario) {
+  let estados = 0;
+  for (const [idServicio, info] of situacion) {
+    if (!estadoServicioDesalineado(info)) continue;
+    const motivo = [
+      info.numero_mes != null ? `Mes ${info.numero_mes} del plan #${info.id_mantenimiento_plan}` : `Plan #${info.id_mantenimiento_plan}`,
+      info.cuota ? `cuota: ${info.estado_cobro}` : 'mes sin aprobar',
+      esFacturado(info.estado_facturacion) ? `factura ${info.factura?.numero_factura || 'emitida'}` : null
+    ].filter(Boolean).join(' · ');
+    const movido = await cambiarEstadoServicioSiEstaEn(
+      idServicio, [info.estado_servicio], info.estado_servicio_mes, idUsuario, motivo
+    );
+    if (movido) estados += 1;
+  }
+  return estados;
 }
 
 /**
@@ -222,5 +346,8 @@ module.exports = {
   facturacionDeServiciosPlan,
   sincronizarFacturacionServiciosPlan,
   sincronizarServiciosDeCobroPlan,
-  estadoCobroDeCuota
+  estadoCobroDeCuota,
+  estadoServicioDelMes,
+  estadoServicioDesalineado,
+  ESTADOS_SERVICIO_PLAN_POST_REVISION
 };

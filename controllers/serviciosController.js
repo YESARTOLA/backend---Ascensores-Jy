@@ -53,7 +53,7 @@ const { INCLUDE_DOCUMENTOS_ENTREGA } = require('../utils/documentosEntrega');
 const { combinarFechaHoraLima, parseYMDLima, parseYMDFinDiaLima, parseYMDUTC, ymdDeFecha, addDiasYMD } = require('../utils/tiempo');
 const { crearCobroInicial } = require('../utils/crearCobroInicial');
 const { planFacturaPorMes, montoCobroServicioPlanLegacy, crearCobroServicioPlanLegacy } = require('../utils/cobroServicioPlanLegacy');
-const { facturacionDeServiciosPlan, sincronizarFacturacionServiciosPlan } = require('../utils/facturacionServiciosPlan');
+const { facturacionDeServiciosPlan, sincronizarFacturacionServiciosPlan, estadoServicioDesalineado } = require('../utils/facturacionServiciosPlan');
 const {
   sincronizarRecordatorioServicio,
   sincronizarRecordatorioRevisarServicio,
@@ -879,15 +879,24 @@ const revisarServicio = async (req, res) => {
       where: { id_servicio: id },
       data: { estado_administrativo: ESTADO_ADMIN_REVISADO, ...trazaRevision }
     });
+    // Mantenimiento de un plan que cobra por mes: no tiene cobro propio y su
+    // precio es 0 (lo cobrado es el mensual del plan), así que su estado lo
+    // dicta la cuota de SU MES (utils/facturacionServiciosPlan.js). Antes caía
+    // siempre en «Cobrado total» aunque el mes no se hubiera cobrado.
+    const mesDelPlan = servicio.id_mantenimiento_plan
+      ? (await facturacionDeServiciosPlan(prisma, [id])).get(id)
+      : null;
     // Con importe entra a cobros, salvo que su cobro ya se haya movido antes de
     // la revisión (adelanto abonado o facturado): entonces hereda ese estado.
     const monto = Number(servicio.cobro?.monto_total || servicio.precio_interno || 0);
-    const destino = (monto > 0 && servicio.sin_cobro !== 1)
-      ? (estadoServicioPorMovimientoDeCobro({
-          cobro: servicio.cobro,
-          estadoFacturacion: servicio.servicio_realizado?.estado_facturacion
-        }) || 'A gestión de cobro')
-      : 'Cobrado total';
+    const destino = mesDelPlan
+      ? mesDelPlan.estado_servicio_mes
+      : (monto > 0 && servicio.sin_cobro !== 1)
+        ? (estadoServicioPorMovimientoDeCobro({
+            cobro: servicio.cobro,
+            estadoFacturacion: servicio.servicio_realizado?.estado_facturacion
+          }) || 'A gestión de cobro')
+        : 'Cobrado total';
     await cambiarEstadoServicio(id, destino, req.user.id, observaciones || 'Revisión administrativa aprobada');
 
     await registrarAuditoria({
@@ -2038,11 +2047,13 @@ const realizados = async (req, res) => {
     // Lo guardado (de lo que tiran filtros y tarjetas) pudo quedar atrás — una
     // cuota que venció desde el último movimiento, o datos de antes de esta
     // regla —: se realinea el plan en segundo plano, como hace Gestión de
-    // cobros con la mora de sus cobros.
+    // cobros con la mora de sus cobros. Incluye el estado del servicio de las
+    // visitas ya revisadas (A gestión de cobro → En cobro al vencer la cuota…).
     const planesDesalineados = new Set(result.data
       .filter(r => {
         const p = facturacionPlan.get(r.id_servicio);
-        return p && (p.estado_facturacion !== r.estado_facturacion || p.estado_cobro !== r.estado_cobro);
+        return p && (p.estado_facturacion !== r.estado_facturacion || p.estado_cobro !== r.estado_cobro
+          || estadoServicioDesalineado(p));
       })
       .map(r => facturacionPlan.get(r.id_servicio).id_mantenimiento_plan));
     for (const idPlan of planesDesalineados) {

@@ -50,6 +50,10 @@ const COLORES = {
 };
 
 const ESTADOS_TERMINALES_SERVICIO = ['Cerrado', 'Cancelado', 'Cobrado total', 'Facturado'];
+// Estados de cobro de un servicio ya revisado (espejo de
+// estadoServicio.ESTADOS_SERVICIO_EN_COBRO; inline por la misma dependencia
+// circular de arriba).
+const ESTADOS_SERVICIO_EN_COBRO = ['A gestión de cobro', 'En cobro', 'Cobrado parcial', 'Cobrado total', 'Facturado'];
 // Atendida o cancelada: la emergencia ya no está en atención (utils/estadoAtencion.js).
 const { esEmergenciaCerrada } = require('./estadoAtencion');
 const ESTADOS_TERMINALES_COBRO = ['Pagado', 'Cerrado', 'Incobrable'];
@@ -89,13 +93,22 @@ async function sincronizarRecordatorioServicio(servicioId) {
     include: {
       cliente: true,
       ascensores: { where: { estado: 1 }, include: { ascensor: { select: { codigo: true } } } },
-      tipo_servicio: true
+      tipo_servicio: true,
+      cobro: { select: { estado: true } }
     }
   });
   if (!s || s.estado !== 1) {
     return descartarAuto({ tipo: 'servicio', id_servicio: servicioId });
   }
   if (ESTADOS_TERMINALES_SERVICIO.includes(s.estado_servicio)) {
+    return descartarAuto({ tipo: 'servicio', id_servicio: servicioId });
+  }
+  // Mantenimiento de plan ya revisado y sin cobro propio: lo que queda es
+  // cobrar la cuota de su mes, que lleva su propio recordatorio de cobro. El de
+  // la visita ya no aplica (antes la revisión la dejaba siempre en «Cobrado
+  // total», terminal; ahora sigue a la cuota: utils/facturacionServiciosPlan.js).
+  if (s.id_mantenimiento_plan && !(s.cobro && s.cobro.estado === 1)
+      && ESTADOS_SERVICIO_EN_COBRO.includes(s.estado_servicio)) {
     return descartarAuto({ tipo: 'servicio', id_servicio: servicioId });
   }
   // Un servicio aprobado por cotización nace sin fecha de programación: el área

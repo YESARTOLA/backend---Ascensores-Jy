@@ -56,6 +56,12 @@ function fechaTexto(v) {
   return `${d}/${m}/${y}`;
 }
 
+/** «YYYY-MM-DD HH:mm» (hora de Lima, ya resuelta en la foto) → «DD/MM/YYYY HH:mm». */
+function fechaHoraTexto(v) {
+  const m = /^(\d{4})-(\d{2})-(\d{2})[ T](\d{2}:\d{2})/.exec(String(v));
+  return m ? `${m[3]}/${m[2]}/${m[1]} ${m[4]}` : String(v);
+}
+
 /** Valor «vacío» homogéneo: null, '' y listas vacías cuentan igual. */
 function vacio(v) {
   return v === null || v === undefined || (typeof v === 'string' && v.trim() === '')
@@ -86,6 +92,7 @@ function textoDe(def, v, obj, refs) {
     return r?.texto || `#${v}`;
   }
   if (def.formato === 'fecha') return fechaTexto(v);
+  if (def.formato === 'fechaHora') return fechaHoraTexto(v);
   if (def.formato === 'listaFechas') return (Array.isArray(v) ? v : [v]).map(fechaTexto).filter(Boolean).join(', ');
   if (def.formato === 'bool') return claveComparacion(def, v) === '1' ? 'Sí' : 'No';
   if (def.mapa) return def.mapa[v] ?? String(v);
@@ -103,7 +110,7 @@ function archivoDe(def, v, refs) {
 //   campos[].clave    : propiedad comparada (para referencias, el id).
 //   campos[].texto    : propiedad con el texto ya resuelto (opcional).
 //   campos[].ref      : 'cliente' | 'ascensor' | 'archivo' → se resuelve el id.
-//   campos[].formato  : 'fecha' | 'listaFechas' | 'bool'.
+//   campos[].formato  : 'fecha' | 'fechaHora' («YYYY-MM-DD HH:mm») | 'listaFechas' | 'bool'.
 //   campos[].mapa     : catálogo valor → texto.
 //   campos[].soloEn   : acciones en las que se muestra el campo.
 //   accion(e)         : texto de la acción (si no, ACCION_TEXTO_DEFECTO).
@@ -126,6 +133,7 @@ const ENTIDADES = {
       { clave: 'id_ascensor', texto: 'ascensor', etiqueta: 'Ascensor', ref: 'ascensor' },
       { clave: 'motivo', etiqueta: 'Motivo' },
       { clave: 'nivel_urgencia', etiqueta: 'Estado interno', mapa: URGENCIAS_EMERGENCIA },
+      { clave: 'fecha_reporte', etiqueta: 'Fecha y hora reportada', formato: 'fechaHora' },
       { clave: 'dias_programados', etiqueta: 'Días programados', formato: 'listaFechas' },
       { clave: 'hora_programada', etiqueta: 'Hora programada' },
       { clave: 'fecha_estimada_entrega', etiqueta: 'Fecha estimada de término', formato: 'fecha' },

@@ -4,10 +4,12 @@ const { puedeVerFinanzasReq, servicioSinPrecios } = require('../utils/visibilida
 const { generarCodigoServicio } = require('../utils/codigoServicio');
 const { datosSitioParaServicio } = require('../utils/datosSitioAscensor');
 const { registrarAuditoria } = require('../utils/auditoria');
-const { hmLima, inicioDelDiaLima, parseYMDLima, finDelDiaLima, ymdDeFecha } = require('../utils/tiempo');
+const {
+  hmLima, ymdLima, inicioDelDiaLima, parseYMDLima, finDelDiaLima, ymdDeFecha, parseDateTimeLocalLima
+} = require('../utils/tiempo');
 const { sincronizarRecordatorioEmergencia, sincronizarRecordatorioServicio } = require('../utils/recordatoriosAuto');
 const { paginar, nulosAlFinal } = require('../utils/paginacion');
-const { derivarEjecucion } = require('../utils/ejecucionFechas');
+const { derivarEjecucion, fechaInicioReal, INCLUDE_HISTORIAL_INICIO } = require('../utils/ejecucionFechas');
 const { validarConsistenciaAsignaciones } = require('../utils/asignacionesValidaciones');
 const { ESTADO_SERVICIO_CANCELADO } = require('../utils/estadoServicio');
 const { ESTADO_EMERGENCIA_INICIAL, ESTADOS_EMERGENCIA } = require('../utils/estadoAtencion');
@@ -63,7 +65,7 @@ async function fotoEmergencia(id, db = prisma) {
     where: { id },
     select: {
       id: true, id_servicio: true, id_cliente: true, id_ascensor: true,
-      motivo: true, nivel_urgencia: true, observaciones: true,
+      motivo: true, nivel_urgencia: true, observaciones: true, fecha_reporte: true,
       cliente: { select: { nombre: true } },
       ascensor: { select: { codigo: true, edificio: { select: { nombre: true } } } },
       archivos: {
@@ -91,12 +93,35 @@ async function fotoEmergencia(id, db = prisma) {
     ascensor: [em.ascensor?.codigo, em.ascensor?.edificio?.nombre].filter(Boolean).join(' · ') || null,
     motivo: em.motivo,
     nivel_urgencia: em.nivel_urgencia,
+    // «YYYY-MM-DD HH:mm» en hora de Lima (formato 'fechaHora' del historial).
+    fecha_reporte: em.fecha_reporte ? `${ymdLima(em.fecha_reporte)} ${hmLima(em.fecha_reporte)}` : null,
     dias_programados: dias,
     hora_programada: s?.hora_programada || null,
     fecha_estimada_entrega: s?.fecha_estimada_entrega ? ymdDeFecha(s.fecha_estimada_entrega) : null,
     observaciones: em.observaciones || null,
     adjuntos: em.archivos.map(a => a.archivo?.nombre_original).filter(Boolean)
   };
+}
+
+// Margen para el reloj del navegador: el formulario precarga «ahora» con la
+// hora del equipo del usuario, que puede ir unos minutos adelantado.
+const MARGEN_FUTURO_REPORTE_MS = 5 * 60000;
+
+/**
+ * «Fecha y hora reportada»: cuándo avisó el cliente de la emergencia (input
+ * datetime-local, hora de Lima). Se registra a menudo después del aviso, por
+ * eso es editable y distinta de la fecha de registro (date_time_registration).
+ * Sin valor (undefined, null o '') → { valor: null }: el alta usa «ahora» y la
+ * edición conserva la que había.
+ */
+function leerFechaReporte(v) {
+  if (v === undefined || v === null || String(v).trim() === '') return { valor: null };
+  const f = parseDateTimeLocalLima(v);
+  if (!f || isNaN(f.getTime())) return { error: 'La fecha y hora reportada no es válida.' };
+  if (f.getTime() > Date.now() + MARGEN_FUTURO_REPORTE_MS) {
+    return { error: 'La fecha y hora reportada no puede ser posterior al momento actual.' };
+  }
+  return { valor: f };
 }
 
 /** Cancelada = el trabajo no se hizo: es lo único que ya no se edita. */
@@ -143,18 +168,6 @@ const obtener = async (req, res) => {
 // ---- Orden por columna del listado ----
 // (Los mismos criterios están en correctivosController.js: la tabla es igual.)
 
-// «Fecha programada»: el primer día de trabajo con su hora, igual que la celda
-// (etiquetaProgramacion del frontend: la grilla `dias` manda; sin ella,
-// fecha_programada). Valor numérico: el día en ms más la hora.
-function inicioProgramado(servicio) {
-  if (!servicio) return null;
-  const dias = (servicio.dias || []).map(d => d.fecha?.getTime()).filter(t => Number.isFinite(t));
-  const dia = dias.length ? Math.min(...dias) : servicio.fecha_programada?.getTime();
-  if (!Number.isFinite(dia)) return null;
-  const [, h = 0, m = 0] = /^(\d{1,2}):(\d{2})/.exec(servicio.hora_programada || '') || [];
-  return dia + (Number(h) * 60 + Number(m)) * 60000;
-}
-
 // Estado por el orden del catálogo (En atención → Atendida → Cancelada), no
 // alfabético. Es el valor guardado que pinta la celda, que el servicio mantiene
 // al día (utils/estadoAtencion.js).
@@ -168,22 +181,21 @@ const ordenPorCatalogo = (campo, catalogo) => ({
 });
 
 // Claves = `campo` de cada <ThOrden> en pages/Emergencias.jsx.
+// Las tres fechas de la tabla: registro (alta en el sistema), reportada (cuándo
+// avisó el cliente; se elige en el formulario) y ejecución (inicio real del
+// servicio vinculado, el mismo dato del filtro «Inicio de ejecución»).
 const ORDENES_EMERGENCIAS = {
+  registro: dir => [{ date_time_registration: nulosAlFinal(dir) }, { fecha_reporte: dir }],
   reportada: dir => ({ fecha_reporte: dir }),
   edificio: dir => [{ ascensor: { edificio: { nombre: dir } } }, { ascensor: { codigo: dir } }],
   motivo: dir => ({ motivo: dir }),
-  programada: {
-    select: {
-      servicio: {
-        select: {
-          fecha_programada: true, hora_programada: true,
-          dias: { where: { estado: 1 }, select: { fecha: true } }
-        }
-      }
-    },
-    valor: e => inicioProgramado(e.servicio)
+  ejecucion: {
+    select: { servicio: { select: { historial_estados: INCLUDE_HISTORIAL_INICIO } } },
+    valor: e => {
+      const inicio = fechaInicioReal(e.servicio);
+      return inicio ? new Date(inicio).getTime() : null;
+    }
   },
-  estimada: dir => ({ servicio: { fecha_estimada_entrega: nulosAlFinal(dir) } }),
   estado: ordenPorCatalogo('estado_emergencia', ESTADOS_EMERGENCIA),
   // En seguimiento → Cotizado → Aceptado; los valores anteriores, detrás.
   urgencia: { select: { nivel_urgencia: true }, valor: e => rangoUrgencia('emergencia', e.nivel_urgencia) },
@@ -301,6 +313,9 @@ const crear = async (req, res) => {
     const consistencia = validarConsistenciaAsignaciones(tecnicos);
     if (!consistencia.ok) return res.status(400).json({ error: consistencia.error });
 
+    const reporte = leerFechaReporte(d.fecha_reporte);
+    if (reporte.error) return res.status(400).json({ error: reporte.error });
+
     // Fechas de agenda: el usuario elige la fecha programada (por defecto hoy) y,
     // opcionalmente, una fecha estimada de término. Los DÍAS DE TRABAJO pueden
     // ser un rango, fechas sueltas o una combinación (`dias`; ver
@@ -372,6 +387,8 @@ const crear = async (req, res) => {
         id_ascensor: Number(d.id_ascensor),
         motivo: d.motivo,
         nivel_urgencia: urgenciaParaAlta('emergencia', d.nivel_urgencia),
+        // Sin fecha reportada, la de la base: el momento del registro.
+        ...(reporte.valor ? { fecha_reporte: reporte.valor } : {}),
         // Luego lo mantiene al día el servicio (utils/estadoAtencion.js).
         estado_emergencia: ESTADO_EMERGENCIA_INICIAL,
         observaciones: d.observaciones || null,
@@ -481,6 +498,8 @@ const actualizar = async (req, res) => {
     const urgencia = urgenciaParaEdicion('emergencia', d.nivel_urgencia, previo.nivel_urgencia);
     if (urgencia.error) return res.status(400).json({ error: urgencia.error });
     const nuevoNivel = urgencia.valor;
+    const reporte = leerFechaReporte(d.fecha_reporte);
+    if (reporte.error) return res.status(400).json({ error: reporte.error });
     const nuevaMoneda = d.moneda ?? servicioPrevio?.moneda ?? 'PEN';
     const nuevoIdCliente = d.id_cliente ? Number(d.id_cliente) : (servicioPrevio?.id_cliente ?? previo.id_cliente);
     const nuevoIdAscensor = d.id_ascensor ? Number(d.id_ascensor) : (servicioPrevio?.id_ascensor ?? previo.id_ascensor);
@@ -531,6 +550,7 @@ const actualizar = async (req, res) => {
           id_ascensor: nuevoIdAscensor,
           motivo: nuevoMotivo,
           nivel_urgencia: nuevoNivel,
+          ...(reporte.valor ? { fecha_reporte: reporte.valor } : {}),
           // `estado_emergencia` no se edita: lo deriva el servicio que atiende la
           // emergencia (ver sincronizarEstadoAtencion en utils/estadoServicio.js).
           observaciones: d.observaciones ?? previo.observaciones,

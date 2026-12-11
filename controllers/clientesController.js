@@ -522,7 +522,12 @@ const vista360 = async (req, res) => {
           include: {
             tipo_servicio: true,
             ascensores: { where: { estado: 1 }, include: { ascensor: { select: { codigo: true, ubicacion: true, edificio: { select: { nombre: true } } } } } },
-            asignaciones: { include: { tecnico: true }, where: { estado: 1 } }
+            asignaciones: { include: { tecnico: true }, where: { estado: 1 } },
+            // La visita de un plan nace con precio_interno = 0: su importe es el
+            // monto mensual del plan. Sin esto la columna «Precio» la mostraba
+            // como S/ 0.00 (frontend PrecioServicio). servicioSinPrecios lo anula
+            // para los roles sin finanzas.
+            mantenimiento_plan: { select: { id: true, monto_mensual: true, moneda: true } }
           }
         },
         emergencias: {
