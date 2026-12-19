@@ -79,21 +79,50 @@ async function resolverIdEmpresaEmisora(valor) {
   return { id };
 }
 
-// --- Columna «Empresa emisora» de los listados -------------------------------
-// Cotizaciones y Contabilidad muestran con qué empresa se gestionó cada fila.
-// Se conserva aunque la empresa se haya eliminado después: la cotización se
-// emitió con ella. Los servicios sin cotización (visitas de plan, servicios
-// directos) no eligen empresa y quedan sin ella.
+// --- Columna y filtro «Empresa emisora» de los listados ----------------------
+// Cotizaciones y Contabilidad muestran con qué empresa se gestionó cada fila y
+// permiten filtrar por ella, con la MISMA regla para las dos cosas. Se conserva
+// aunque la empresa se haya eliminado después: la cotización se emitió con
+// ella. Los servicios sin cotización (visitas de plan, servicios directos) no
+// eligen empresa y quedan sin ella.
 
 /** Lo que pinta la columna: razón social y, debajo, el RUC. */
 const SELECT_EMPRESA_COLUMNA = { select: { id: true, razon_social: true, ruc: true } };
 
 /**
- * Empresa con la que se gestiona cada cotización, para Contabilidad: la de su
- * última versión APROBADA —la que rige el servicio, su cobro y sus facturas,
- * aunque después se abra una renegociación con otra empresa—; si aún no tiene
- * versión aprobada, la de su última versión activa (la que muestra la fila de
- * Cotizaciones).
+ * Qué versión de la cotización decide su empresa en cada listado:
+ *   FILA    → Cotizaciones: la última versión activa (la que pinta la fila).
+ *   GESTION → Contabilidad: la última APROBADA —la que rige el servicio, su
+ *             cobro y sus facturas, aunque después se abra una renegociación
+ *             con otra empresa—; sin aprobada, la última activa.
+ */
+const CRITERIO_EMPRESA = Object.freeze({ FILA: 'fila', GESTION: 'gestion' });
+
+const WHERE_VERSION_ACTIVA = { estado: 1 };
+const ORDEN_VERSIONES = { numero_version: 'desc' };
+
+/**
+ * @param {Array} versiones  activas, por numero_version DESC (ORDEN_VERSIONES),
+ *   con `id_cotizacion` y `estado_version`.
+ * @returns {Map<number, object>} id_cotizacion → versión que decide la empresa
+ */
+function versionQueDecide(versiones, criterio) {
+  const elegida = new Map();
+  const conAprobada = new Set();
+  for (const v of versiones) {
+    const id = v.id_cotizacion;
+    if (!elegida.has(id)) elegida.set(id, v);
+    if (criterio === CRITERIO_EMPRESA.GESTION && v.estado_version === ESTADOS_VERSION.APROBADO && !conAprobada.has(id)) {
+      elegida.set(id, v);
+      conAprobada.add(id);
+    }
+  }
+  return elegida;
+}
+
+/**
+ * Empresa con la que se gestiona cada cotización, para Contabilidad
+ * (CRITERIO_EMPRESA.GESTION).
  *
  * @param {Array<number|null>} idsCotizacion
  * @returns {Promise<Map<number, {id: number, razon_social: string, ruc: string}>>}
@@ -104,23 +133,46 @@ async function empresasDeCotizaciones(idsCotizacion, tx = prisma) {
   const mapa = new Map();
   if (!ids.length) return mapa;
   const versiones = await tx.tbl_cotizaciones_versiones.findMany({
-    where: { id_cotizacion: { in: ids }, estado: 1 },
-    orderBy: { numero_version: 'desc' },
+    where: { ...WHERE_VERSION_ACTIVA, id_cotizacion: { in: ids } },
+    orderBy: ORDEN_VERSIONES,
     select: { id_cotizacion: true, estado_version: true, empresa_emisora: SELECT_EMPRESA_COLUMNA }
   });
-  const ultimaActiva = new Map();
-  for (const v of versiones) {
-    if (!ultimaActiva.has(v.id_cotizacion)) ultimaActiva.set(v.id_cotizacion, v);
-    if (v.estado_version === ESTADOS_VERSION.APROBADO && !mapa.has(v.id_cotizacion)) {
-      mapa.set(v.id_cotizacion, v.empresa_emisora);
-    }
+  for (const [id, v] of versionQueDecide(versiones, CRITERIO_EMPRESA.GESTION)) {
+    if (v.empresa_emisora) mapa.set(id, v.empresa_emisora);
   }
-  for (const [id, v] of ultimaActiva) if (!mapa.has(id)) mapa.set(id, v.empresa_emisora);
-  for (const [id, empresa] of mapa) if (!empresa) mapa.delete(id);
   return mapa;
+}
+
+/** Id de empresa del filtro (?id_empresa_emisora=): entero positivo o null. */
+function leerIdEmpresaFiltro(valor) {
+  const id = Number(valor);
+  return Number.isInteger(id) && id > 0 ? id : null;
+}
+
+/**
+ * Filtro «Empresa emisora»: ids de las cotizaciones cuya empresa, según
+ * `criterio` (CRITERIO_EMPRESA), es `idEmpresa`. Así el filtro deja
+ * exactamente las filas cuya columna muestra esa empresa.
+ *
+ * @returns {Promise<number[]>}
+ */
+async function idsCotizacionesDeEmpresa(idEmpresa, criterio, tx = prisma) {
+  // Solo las cotizaciones con alguna versión de esa empresa pueden resultar.
+  const versiones = await tx.tbl_cotizaciones_versiones.findMany({
+    where: {
+      ...WHERE_VERSION_ACTIVA,
+      cotizacion: { versiones: { some: { ...WHERE_VERSION_ACTIVA, id_empresa_emisora: idEmpresa } } }
+    },
+    orderBy: ORDEN_VERSIONES,
+    select: { id_cotizacion: true, estado_version: true, id_empresa_emisora: true }
+  });
+  return [...versionQueDecide(versiones, criterio)]
+    .filter(([, v]) => v.id_empresa_emisora === idEmpresa)
+    .map(([id]) => id);
 }
 
 module.exports = {
   obtenerPredeterminada, obtenerDatosEmpresa, resolverIdEmpresaEmisora,
-  SELECT_EMPRESA_COLUMNA, empresasDeCotizaciones
+  SELECT_EMPRESA_COLUMNA, CRITERIO_EMPRESA, empresasDeCotizaciones,
+  leerIdEmpresaFiltro, idsCotizacionesDeEmpresa
 };

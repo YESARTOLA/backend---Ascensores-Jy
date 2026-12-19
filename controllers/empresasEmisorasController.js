@@ -40,12 +40,19 @@ async function desmarcarOtrasPredeterminadas(tx, idConservar, userId) {
  * Lista las empresas activas, la predeterminada primero. Lectura abierta a
  * cualquier usuario autenticado: razón social y RUC son los datos públicos que
  * se imprimen en los PDF, y el formulario de cotización los necesita.
+ *
+ * `?incluir_eliminadas=1` (filtros «Empresa emisora» de Cotizaciones y
+ * Contabilidad) suma, al final, las eliminadas que aún figuran en alguna
+ * versión de cotización: sus filas siguen mostrándolas y deben poder filtrarse.
  */
-const listar = async (_req, res) => {
+const listar = async (req, res) => {
   try {
+    const incluirEliminadas = req.query?.incluir_eliminadas === '1';
     const empresas = await prisma.tbl_empresas_emisoras.findMany({
-      where: { estado: 1 },
-      orderBy: [{ es_predeterminada: 'desc' }, { razon_social: 'asc' }]
+      where: incluirEliminadas
+        ? { OR: [{ estado: 1 }, { versiones_cotizacion: { some: { estado: 1 } } }] }
+        : { estado: 1 },
+      orderBy: [{ estado: 'desc' }, { es_predeterminada: 'desc' }, { razon_social: 'asc' }]
     });
     res.json({ data: empresas });
   } catch (err) {

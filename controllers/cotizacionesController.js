@@ -15,7 +15,9 @@ const { replicarEnModulo } = require('../utils/replicarEnModulo');
 const { clasificarTipoServicio } = require('../utils/clasificacionServicio');
 const { estaServicioFinalizado, ESTADO_SERVICIO_CANCELADO } = require('../utils/estadoServicio');
 const configuracion = require('../utils/configuracion');
-const { resolverIdEmpresaEmisora, SELECT_EMPRESA_COLUMNA } = require('../utils/empresaEmisora');
+const {
+  resolverIdEmpresaEmisora, SELECT_EMPRESA_COLUMNA, CRITERIO_EMPRESA, leerIdEmpresaFiltro, idsCotizacionesDeEmpresa
+} = require('../utils/empresaEmisora');
 const { normalizarSeleccionCuentas } = require('../utils/cuentasEmpresa');
 const { normalizarMoneda } = require('../utils/catalogosBancarios');
 const { ESTADO_FACTURACION_SIN } = require('../utils/estadoFactura');
@@ -246,7 +248,7 @@ function condicionRangoFechas({ estado_global, desde, hasta }) {
 // exportación, para que el Excel traiga exactamente lo que se ve en pantalla con
 // los mismos filtros activos (incluidos "Mostrar anuladas" y el ámbito del
 // usuario). Antes la exportación tenía su propia copia y se había desalineado.
-function construirWhereCotizaciones(query, user) {
+async function construirWhereCotizaciones(query, user) {
   const { q, numero, estado_global, id_cliente, id_ascensor, id_tipo_servicio, desde, hasta, incluir_anuladas } = query;
   const mostrarAnuladas = incluir_anuladas === '1' || incluir_anuladas === 'true';
 
@@ -286,6 +288,10 @@ function construirWhereCotizaciones(query, user) {
   // (Los ascensores "nuevos a instalar" no tienen id y quedan fuera del filtro.)
   if (id_ascensor) and.push({ ascensores: { some: { estado: 1, id_ascensor: Number(id_ascensor) } } });
   if (id_tipo_servicio) and.push({ id_tipo_servicio: Number(id_tipo_servicio) });
+  // Empresa emisora: la de la versión que muestra la fila, la misma que pinta
+  // la columna (utils/empresaEmisora.js, CRITERIO_EMPRESA.FILA).
+  const idEmpresa = leerIdEmpresaFiltro(query.id_empresa_emisora);
+  if (idEmpresa) and.push({ id: { in: await idsCotizacionesDeEmpresa(idEmpresa, CRITERIO_EMPRESA.FILA) } });
   const rangoFechas = condicionRangoFechas({ estado_global, desde, hasta });
   if (rangoFechas) and.push(rangoFechas);
   // Ámbito: un usuario de área (servicios/proyectos) solo ve las cotizaciones
@@ -407,7 +413,7 @@ const listar = async (req, res) => {
     const result = await paginar(
       prisma.tbl_cotizaciones,
       {
-        where: construirWhereCotizaciones(req.query, req.user),
+        where: await construirWhereCotizaciones(req.query, req.user),
         orderBy: { id: 'desc' },
         include: INCLUDE_LISTA
       },
@@ -2584,6 +2590,10 @@ async function describirFiltrosCotizaciones(query) {
   if (id_ascensor) {
     partes.push(`Ascensor: ${await nombrePorId('tbl_ascensores', id_ascensor, 'codigo') || id_ascensor}`);
   }
+  if (leerIdEmpresaFiltro(query.id_empresa_emisora)) {
+    const id = query.id_empresa_emisora;
+    partes.push(`Empresa emisora: ${await nombrePorId('tbl_empresas_emisoras', id, 'razon_social') || id}`);
+  }
   if (desde || hasta) {
     // Misma fecha sobre la que filtra condicionRangoFechas.
     const fecha = rangoEsPorFechaAceptacion(estado_global) ? 'Aceptación' : 'Creación';
@@ -2615,9 +2625,10 @@ const exportar = async (req, res) => {
 
     // Mismo where que el listado (incluye el ámbito del usuario y "Mostrar
     // anuladas"): el archivo trae el conjunto filtrado completo, sin paginar.
+    const where = await construirWhereCotizaciones(req.query, req.user);
     const [cotizaciones, filtros] = await Promise.all([
       prisma.tbl_cotizaciones.findMany({
-        where: construirWhereCotizaciones(req.query, req.user),
+        where,
         orderBy: { id: 'desc' },
         include: INCLUDE_LISTA
       }),

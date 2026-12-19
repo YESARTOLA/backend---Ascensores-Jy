@@ -47,7 +47,7 @@ const {
 const { normalizarMoneda } = require('../utils/catalogosBancarios');
 const { whereRealizadoConMonto, whereTotalRealizadoEnRango } = require('../utils/montoACobrar');
 const { whereAprobadaEnRango } = require('../utils/estadoCotizacion');
-const { empresasDeCotizaciones } = require('../utils/empresaEmisora');
+const { empresasDeCotizaciones, CRITERIO_EMPRESA, leerIdEmpresaFiltro, idsCotizacionesDeEmpresa } = require('../utils/empresaEmisora');
 const { INCLUDE_HISTORIAL_INICIO, fechasServicioContable, fechaProgramacionServicio, whereFechaServicioEnRango } = require('../utils/fechaServicioContable');
 const { SELECT_REGISTRO_APROBACION, registroContable, whereRegistroContableEnRango, fechaComprobanteContable, idsServicioConComprobanteEnRango } = require('../utils/fechasContables');
 const { INCLUDE_DOCUMENTOS_ENTREGA } = require('../utils/documentosEntrega');
@@ -1946,6 +1946,12 @@ const realizados = async (req, res) => {
     // catálogo se ignora (normalizarMoneda devuelve null).
     const monedaFiltro = normalizarMoneda(moneda);
     if (monedaFiltro) servicioWhere.moneda = monedaFiltro;
+    // Filtro por "Empresa emisora": la de la cotización del servicio, con la
+    // misma regla que pinta la columna (utils/empresaEmisora.js,
+    // CRITERIO_EMPRESA.GESTION). Los servicios sin cotización no tienen empresa
+    // y quedan fuera. Entra en el `where` del resumen: las tarjetas también.
+    const idEmpresa = leerIdEmpresaFiltro(req.query.id_empresa_emisora);
+    if (idEmpresa) servicioWhere.id_cotizacion = { in: await idsCotizacionesDeEmpresa(idEmpresa, CRITERIO_EMPRESA.GESTION) };
     // Rango por FECHA DE APROBACIÓN de la cotización del servicio, con el mismo
     // criterio que el listado de Cotizaciones y que Gestión de cobros. Es
     // independiente del rango de fecha de servicio (desde/hasta): se combinan.
