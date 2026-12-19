@@ -1,8 +1,9 @@
 /**
  * Documentación por cuota de las cotizaciones de Proyectos.
  *
- * Cada cuota del plan de pagos guarda hasta cuatro documentos, uno por tipo:
- * factura, constancia de pago, detracción y un documento adicional. Pensado
+ * Cada cuota del plan de pagos guarda su documentación en cuatro tipos:
+ * factura, constancia de pago, detracción y documentos adicionales, con uno o
+ * varios archivos por tipo (p. ej. varias facturas de una misma cuota). Pensado
  * para las cotizaciones de proyectos anteriores, que se aprueban en el sistema
  * con los pagos ya hechos.
  *

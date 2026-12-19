@@ -1643,8 +1643,9 @@ model tbl_cotizaciones_archivos {
 }
 
 // Documentación por cuota de una cotización de Proyectos: factura, constancia
-// de pago, detracción y un documento adicional (`tipo`, catálogo en
-// utils/documentosCuotaCotizacion.js), un archivo por tipo y cuota.
+// de pago, detracción y documentos adicionales (`tipo`, catálogo en
+// utils/documentosCuotaCotizacion.js), uno o varios archivos por tipo y cuota
+// (una fila por archivo).
 // Vive SOLO en Cotizaciones: no se copia al proyecto al aprobar ni aparece en
 // Cobros/Contabilidad (por eso no usa tbl_cotizaciones_archivos, que el
 // detalle del proyecto muestra como «Adjuntos de la cotización»).

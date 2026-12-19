@@ -15,7 +15,7 @@ const { replicarEnModulo } = require('../utils/replicarEnModulo');
 const { clasificarTipoServicio } = require('../utils/clasificacionServicio');
 const { estaServicioFinalizado, ESTADO_SERVICIO_CANCELADO } = require('../utils/estadoServicio');
 const configuracion = require('../utils/configuracion');
-const { resolverIdEmpresaEmisora } = require('../utils/empresaEmisora');
+const { resolverIdEmpresaEmisora, SELECT_EMPRESA_COLUMNA } = require('../utils/empresaEmisora');
 const { normalizarSeleccionCuentas } = require('../utils/cuentasEmpresa');
 const { normalizarMoneda } = require('../utils/catalogosBancarios');
 const { ESTADO_FACTURACION_SIN } = require('../utils/estadoFactura');
@@ -311,7 +311,9 @@ const INCLUDE_LISTA = {
     take: 1,
     select: {
       id: true, numero_version: true, estado_version: true,
-      monto_total: true, moneda: true
+      monto_total: true, moneda: true,
+      // Columna «Empresa emisora»: la de la versión que muestra la fila.
+      empresa_emisora: SELECT_EMPRESA_COLUMNA
     }
   },
   servicios: {
@@ -369,6 +371,8 @@ const ORDENES_COTIZACIONES = {
   // Celda en dos niveles (TipoServicioCelda): el tipo padre arriba y el
   // subtipo debajo; ambos obligatorios en la cotización.
   tipo: dir => [{ tipo_servicio: { nombre: dir } }, { subtipo_servicio: { nombre: dir } }],
+  // Razón social de la empresa emisora de la versión de la fila.
+  empresa: { select: SELECT_VERSION_LISTA, valor: c => versionDeFila(c)?.empresa_emisora?.razon_social },
   version: {
     select: { ...SELECT_VERSION_LISTA, version_activa: true },
     valor: c => versionDeFila(c)?.numero_version || c.version_activa
@@ -2374,9 +2378,10 @@ const eliminarArchivo = async (req, res) => {
 
 // ===================================================================
 // Documentación por cuota (solo cotizaciones de Proyectos): factura,
-// constancia de pago, detracción y un documento adicional por cuota, un
-// archivo por tipo. Vive SOLO en la cotización: no se copia al proyecto al
-// aprobar ni aparece en Cobros. Regla en utils/documentosCuotaCotizacion.js.
+// constancia de pago, detracción y documentos adicionales por cuota, uno o
+// varios archivos por tipo. Vive SOLO en la cotización: no se copia al
+// proyecto al aprobar ni aparece en Cobros. Regla en
+// utils/documentosCuotaCotizacion.js.
 // ===================================================================
 
 const INCLUDE_DOCUMENTOS_CUOTA = {
@@ -2394,7 +2399,7 @@ function listarDocumentosCuota(idCotizacion, tx = prisma) {
 
 // Validación común de adjuntar / quitar. Con `exigirCuota`, la cuota tiene que
 // existir en el plan de alguna versión; quitar no lo exige, para poder limpiar
-// el documento de una cuota que ya no figura en ningún plan.
+// los documentos de una cuota que ya no figura en ningún plan.
 async function resolverCuotaDocumento(req, { exigirCuota }) {
   const idCotizacion = Number(req.params.id);
   const numero = Number(req.params.numero);
@@ -2424,14 +2429,16 @@ async function resolverCuotaDocumento(req, { exigirCuota }) {
 }
 
 // Bloquea la fila de la cotización hasta el commit: dos cambios simultáneos
-// sobre la misma casilla no dejan dos documentos vigentes del mismo tipo.
+// sobre la misma cotización no se pisan (ni duplican el mismo archivo).
 async function bloquearCotizacionEnTx(tx, idCotizacion) {
   await tx.$queryRaw`SELECT id FROM "tbl_cotizaciones" WHERE id = ${idCotizacion} FOR UPDATE`;
 }
 
-// PUT /:id/cuotas/:numero/documentos/:tipo  { id_archivo }
-// Adjunta el documento de ese tipo a la cuota; si ya había uno, lo reemplaza
-// (el anterior se da de baja junto con su archivo).
+// POST /:id/cuotas/:numero/documentos/:tipo  { id_archivo }
+// Suma un documento de ese tipo a la cuota: cada casilla admite varios
+// archivos (p. ej. varias facturas o constancias de una misma cuota) y los
+// que ya tenía se conservan. Volver a mandar un archivo ya ligado no lo
+// duplica.
 const adjuntarDocumentoCuota = async (req, res) => {
   try {
     if (!puedeEditar(req)) return res.status(403).json({ error: 'No autorizado' });
@@ -2446,47 +2453,34 @@ const adjuntarDocumentoCuota = async (req, res) => {
     const arch = await prisma.tbl_archivos.findFirst({ where: { id: idArchivo, estado: 1 } });
     if (!arch) return res.status(404).json({ error: 'Archivo no encontrado' });
 
-    const wasabiKeys = [];
-    let anterior = null;
+    let creado = null;
     const documentos = await prisma.$transaction(async (tx) => {
       await bloquearCotizacionEnTx(tx, cot.id);
-      anterior = await tx.tbl_cotizaciones_cuotas_documentos.findFirst({
-        where: { id_cotizacion: cot.id, numero_cuota: numero, tipo, estado: 1 },
-        include: { archivo: { select: { nombre_original: true } } }
+      const yaLigado = await tx.tbl_cotizaciones_cuotas_documentos.findFirst({
+        where: { id_cotizacion: cot.id, id_archivo: idArchivo, estado: 1 },
+        select: { id: true }
       });
-      if (anterior?.id_archivo === idArchivo) return listarDocumentosCuota(cot.id, tx);
-      if (anterior) {
-        await tx.tbl_cotizaciones_cuotas_documentos.update({
-          where: { id: anterior.id },
-          data: { estado: 0, user_id_modification: req.user.id, date_time_modification: new Date() }
+      if (!yaLigado) {
+        creado = await tx.tbl_cotizaciones_cuotas_documentos.create({
+          data: {
+            id_cotizacion: cot.id,
+            numero_cuota: numero,
+            tipo,
+            id_archivo: idArchivo,
+            user_id_registration: req.user.id
+          }
         });
-        const key = await bajaArchivoEnTx(tx, anterior.id_archivo, req.user.id);
-        if (key) wasabiKeys.push(key);
       }
-      await tx.tbl_cotizaciones_cuotas_documentos.create({
-        data: {
-          id_cotizacion: cot.id,
-          numero_cuota: numero,
-          tipo,
-          id_archivo: idArchivo,
-          user_id_registration: req.user.id
-        }
-      });
       return listarDocumentosCuota(cot.id, tx);
     });
-    await purgarObjetosWasabi(wasabiKeys);
 
-    if (anterior?.id_archivo !== idArchivo) {
-      const etiqueta = etiquetaDocumentoCuota(tipo);
+    if (creado) {
       await registrarAuditoria({
         id_usuario: req.user.id, entidad: 'tbl_cotizaciones', id_entidad: cot.id,
-        accion: anterior ? 'CUOTA_DOC_REPLACE' : 'CUOTA_DOC_CREATE',
-        valor_anterior: anterior
-          ? { numero_cuota: numero, tipo, id_archivo: anterior.id_archivo, archivo: anterior.archivo?.nombre_original || null }
-          : null,
+        accion: 'CUOTA_DOC_CREATE',
         valor_nuevo: {
-          numero_cuota: numero, tipo, id_archivo: idArchivo, archivo: arch.nombre_original,
-          detalle: `Cuota ${numero} · ${etiqueta} · ${arch.nombre_original}`
+          id_documento: creado.id, numero_cuota: numero, tipo, id_archivo: idArchivo, archivo: arch.nombre_original,
+          detalle: `Cuota ${numero} · ${etiquetaDocumentoCuota(tipo)} · ${arch.nombre_original}`
         },
         ip: req.ip
       });
@@ -2498,20 +2492,26 @@ const adjuntarDocumentoCuota = async (req, res) => {
   }
 };
 
-// DELETE /:id/cuotas/:numero/documentos/:tipo
+// DELETE /:id/cuotas/:numero/documentos/:tipo/:idDocumento
+// Quita ese documento (y da de baja su archivo); los demás de la casilla
+// se conservan.
 const quitarDocumentoCuota = async (req, res) => {
   try {
     if (!puedeEditar(req)) return res.status(403).json({ error: 'No autorizado' });
     const r = await resolverCuotaDocumento(req, { exigirCuota: false });
     if (r.error) return res.status(r.status).json({ error: r.error });
     const { cot, numero, tipo } = r;
+    const idDocumento = Number(req.params.idDocumento);
+    if (!Number.isInteger(idDocumento) || idDocumento <= 0) {
+      return res.status(400).json({ error: 'Documento no válido' });
+    }
 
     const wasabiKeys = [];
     let quitado = null;
     const documentos = await prisma.$transaction(async (tx) => {
       await bloquearCotizacionEnTx(tx, cot.id);
       quitado = await tx.tbl_cotizaciones_cuotas_documentos.findFirst({
-        where: { id_cotizacion: cot.id, numero_cuota: numero, tipo, estado: 1 },
+        where: { id: idDocumento, id_cotizacion: cot.id, numero_cuota: numero, tipo, estado: 1 },
         include: { archivo: { select: { nombre_original: true } } }
       });
       if (!quitado) return null;
@@ -2530,7 +2530,7 @@ const quitarDocumentoCuota = async (req, res) => {
     await registrarAuditoria({
       id_usuario: req.user.id, entidad: 'tbl_cotizaciones', id_entidad: cot.id,
       accion: 'CUOTA_DOC_DELETE',
-      valor_anterior: { numero_cuota: numero, tipo, id_archivo: quitado.id_archivo, archivo: nombre },
+      valor_anterior: { id_documento: quitado.id, numero_cuota: numero, tipo, id_archivo: quitado.id_archivo, archivo: nombre },
       valor_nuevo: {
         numero_cuota: numero, tipo,
         detalle: `Cuota ${numero} · ${etiquetaDocumentoCuota(tipo)}${nombre ? ` · ${nombre}` : ''}`

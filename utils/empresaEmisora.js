@@ -15,6 +15,7 @@
 
 const prisma = require('../config/prisma');
 const configuracion = require('./configuracion');
+const { ESTADOS_VERSION } = require('./estadoCotizacion');
 
 const CLAVES_CONFIG = [
   'EMPRESA_RAZON_SOCIAL', 'EMPRESA_RUC', 'EMPRESA_DIRECCION',
@@ -78,4 +79,48 @@ async function resolverIdEmpresaEmisora(valor) {
   return { id };
 }
 
-module.exports = { obtenerPredeterminada, obtenerDatosEmpresa, resolverIdEmpresaEmisora };
+// --- Columna «Empresa emisora» de los listados -------------------------------
+// Cotizaciones y Contabilidad muestran con qué empresa se gestionó cada fila.
+// Se conserva aunque la empresa se haya eliminado después: la cotización se
+// emitió con ella. Los servicios sin cotización (visitas de plan, servicios
+// directos) no eligen empresa y quedan sin ella.
+
+/** Lo que pinta la columna: razón social y, debajo, el RUC. */
+const SELECT_EMPRESA_COLUMNA = { select: { id: true, razon_social: true, ruc: true } };
+
+/**
+ * Empresa con la que se gestiona cada cotización, para Contabilidad: la de su
+ * última versión APROBADA —la que rige el servicio, su cobro y sus facturas,
+ * aunque después se abra una renegociación con otra empresa—; si aún no tiene
+ * versión aprobada, la de su última versión activa (la que muestra la fila de
+ * Cotizaciones).
+ *
+ * @param {Array<number|null>} idsCotizacion
+ * @returns {Promise<Map<number, {id: number, razon_social: string, ruc: string}>>}
+ *   sin entrada = sin empresa
+ */
+async function empresasDeCotizaciones(idsCotizacion, tx = prisma) {
+  const ids = [...new Set((idsCotizacion || []).filter(Boolean))];
+  const mapa = new Map();
+  if (!ids.length) return mapa;
+  const versiones = await tx.tbl_cotizaciones_versiones.findMany({
+    where: { id_cotizacion: { in: ids }, estado: 1 },
+    orderBy: { numero_version: 'desc' },
+    select: { id_cotizacion: true, estado_version: true, empresa_emisora: SELECT_EMPRESA_COLUMNA }
+  });
+  const ultimaActiva = new Map();
+  for (const v of versiones) {
+    if (!ultimaActiva.has(v.id_cotizacion)) ultimaActiva.set(v.id_cotizacion, v);
+    if (v.estado_version === ESTADOS_VERSION.APROBADO && !mapa.has(v.id_cotizacion)) {
+      mapa.set(v.id_cotizacion, v.empresa_emisora);
+    }
+  }
+  for (const [id, v] of ultimaActiva) if (!mapa.has(id)) mapa.set(id, v.empresa_emisora);
+  for (const [id, empresa] of mapa) if (!empresa) mapa.delete(id);
+  return mapa;
+}
+
+module.exports = {
+  obtenerPredeterminada, obtenerDatosEmpresa, resolverIdEmpresaEmisora,
+  SELECT_EMPRESA_COLUMNA, empresasDeCotizaciones
+};

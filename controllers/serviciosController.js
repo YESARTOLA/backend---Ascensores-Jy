@@ -47,6 +47,7 @@ const {
 const { normalizarMoneda } = require('../utils/catalogosBancarios');
 const { whereRealizadoConMonto, whereTotalRealizadoEnRango } = require('../utils/montoACobrar');
 const { whereAprobadaEnRango } = require('../utils/estadoCotizacion');
+const { empresasDeCotizaciones } = require('../utils/empresaEmisora');
 const { INCLUDE_HISTORIAL_INICIO, fechasServicioContable, fechaProgramacionServicio, whereFechaServicioEnRango } = require('../utils/fechaServicioContable');
 const { SELECT_REGISTRO_APROBACION, registroContable, whereRegistroContableEnRango, fechaComprobanteContable, idsServicioConComprobanteEnRango } = require('../utils/fechasContables');
 const { INCLUDE_DOCUMENTOS_ENTREGA } = require('../utils/documentosEntrega');
@@ -1796,6 +1797,13 @@ function ordenesRealizados({ verFinanzas, verCobro, situaciones }) {
       valor: f => edificioDeServicio(f.servicio)
     },
     tipo_servicio: dir => ({ servicio: { tipo_servicio: { nombre: dir } } }),
+    // "Empresa emisora" de Contabilidad: la de la cotización del servicio
+    // (utils/empresaEmisora.js → empresasDeCotizaciones, la misma que la pinta).
+    empresa: {
+      select: { servicio: { select: { id_cotizacion: true } } },
+      preparar: filas => empresasDeCotizaciones(filas.map(f => f.servicio?.id_cotizacion)),
+      valor: (f, empresas) => empresas.get(f.servicio?.id_cotizacion)?.razon_social
+    },
     tecnicos: {
       select: { servicio: { select: SELECT_ASIGNACIONES_SERVICIO } },
       valor: f => tecnicosDeServicio(f.servicio)
@@ -2040,10 +2048,15 @@ const realizados = async (req, res) => {
     // de la cuota de su MES del plan. Se adjuntan a la fila (fecha de
     // comprobante, acción: "Facturar mes" solo con el mes aprobado y sin
     // factura) y los estados salen de la misma regla que los sincroniza.
-    const facturacionPlan = await facturacionDeServiciosPlan(
-      prisma,
-      result.data.filter(r => r.servicio?.id_mantenimiento_plan).map(r => r.id_servicio)
-    );
+    const [facturacionPlan, empresas] = await Promise.all([
+      facturacionDeServiciosPlan(
+        prisma,
+        result.data.filter(r => r.servicio?.id_mantenimiento_plan).map(r => r.id_servicio)
+      ),
+      // "Empresa emisora": la de la cotización del servicio. Sin cotización
+      // (visitas de plan, servicios directos) no hay empresa elegida.
+      empresasDeCotizaciones(result.data.map(r => r.servicio?.id_cotizacion))
+    ]);
     // Lo guardado (de lo que tiran filtros y tarjetas) pudo quedar atrás — una
     // cuota que venció desde el último movimiento, o datos de antes de esta
     // regla —: se realinea el plan en segundo plano, como hace Gestión de
@@ -2086,6 +2099,7 @@ const realizados = async (req, res) => {
           // Sale de las facturas del cobro (o del mes del plan): dato de los
           // roles con visibilidad financiera, como el bloque de cobro.
           fecha_comprobante: verFinanzas ? fechaComprobanteContable(r.servicio, plan) : null,
+          empresa_emisora: empresas.get(r.servicio?.id_cotizacion) || null,
           servicio: sanitizarEconomico(sanitizarPrecio(r.servicio, req.user.rol_codigo), req.user.rol_codigo)
         };
       })
